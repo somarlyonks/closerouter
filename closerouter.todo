@@ -70,7 +70,9 @@ CloseRouter:
             [x] remote db is not a startup dependency
             [x] GET /logs, GET /logs/:id, GET /usage served from the local db by the instance that owns it
             [x] each instance applies its own alias map before posting
-            [x] a pending row is drained before the process exits, aborted with a log line past the drain period
+            [x] a row already on the wire is drained before the process exits, aborted with a log line past the drain period
+            [x] uploads leave the response path: bounded queue, 4 concurrent posts, drop instead of waiting
+            [x] body retention bounded by retained size, shed newest first
     test:
         [x] mock provider server
         [x] persistent test.db (test config db)
