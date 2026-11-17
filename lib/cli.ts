@@ -5,6 +5,7 @@ import {startServer} from './server'
 import {loadConfig, parseConfig, printServerConfig, isRemoteDb, type RuntimeConfig} from './config'
 import {sqliteAvailable, openDatabase, closeDatabase, run, getSqliteVersion} from './db'
 import {closeUsageLog, initUsage, applyModelAliases, startRetentionSweep} from './server/logs/db'
+import {dropPendingUploads} from './server/logs/helper'
 import packageJson from '../package.json' with {type: 'json'}
 
 const DEFAULT_CONFIG = resolve(process.cwd(), 'closerouter.json')
@@ -150,11 +151,16 @@ function runServer (config: RuntimeConfig): void {
         // server.close stops accepting connections and fires its callback once the
         // client connections drain; a remote usage row is posted after its response
         // closes and no client waits on it, so the exit waits for the tracked set
-        // to empty instead of assuming the write landed. Parked keep-alive sockets
-        // are retired explicitly so the drain can begin. Past the deadline nothing
-        // left is worth waiting for: aborting settles the tracked requests (which
-        // runs the exit above) and closeAllConnections drops whichever client
-        // socket still holds server.close open.
+        // to empty instead of assuming the write landed. Only rows already on the
+        // wire are tracked - dropPendingUploads discards the ones still queued and
+        // closes the queue, so a shutdown never flushes an upload backlog and a
+        // response landing during the drain window cannot open a post either. It
+        // runs before abortAll so no post can be tracked after the abort.
+        // Parked keep-alive sockets are retired explicitly so the drain can begin. Past
+        // the deadline nothing left is worth waiting for: aborting settles the
+        // tracked requests (which runs the exit above) and closeAllConnections
+        // drops whichever client socket still holds server.close open.
+        dropPendingUploads()
         server.close(() => upstream.whenIdle(exitWhenDrained))
         server.closeIdleConnections()
         setTimeout(() => {

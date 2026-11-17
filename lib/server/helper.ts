@@ -2,10 +2,11 @@ import type {ServerResponse} from 'http'
 
 /** In-flight requests the process owns but no client connection waits on:
  *  provider calls, and the usage rows posted to a remote db. Tracked so
- *  shutdown can drain them - a remote row must reach the owner before the
- *  process exits - and abort the stragglers past the drain period. A Set of
- *  abort callbacks backs the tracker: identity entries give O(1)
- *  delete-by-reference. */
+ *  shutdown can drain them - a row already on the wire must reach the owner
+ *  before the process exits - and abort the stragglers past the drain period.
+ *  Rows still waiting in the usage upload queue are deliberately not tracked:
+ *  shutdown drops them rather than flushing. A Set of abort callbacks backs
+ *  the tracker: identity entries give O(1) delete-by-reference. */
 export interface UpstreamTracker {
     /** Track one in-flight request; the returned callback settles it and must
      *  be called exactly once, whatever end it reaches. */

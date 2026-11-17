@@ -100,68 +100,194 @@ export function feedStreamUsage (state: {carry: string}, usage: UsageCounts, chu
 
 export const USAGE_REQUEST_TIMEOUT_MS = 30_000
 
-/** Record one usage row: in-process into the storage this instance owns, or
- *  through the usage API when the db is remote. Aliasing happens here, so the
- *  row a remote owner receives is already canonical and stored verbatim.
- *  `upstream` tracks the posting request when storage is remote, so shutdown
- *  drains a row that is still on its way to the owner. */
+// A slow owner drops rows; it never grows the process or stalls a request.
+// Queued rows stay outside UpstreamTracker on purpose: shutdown drops whatever
+// is still queued instead of flushing it, because a lost usage row costs less
+// than a delayed exit. Do not add a shutdown flush, a retry, or an outbox.
+export const USAGE_QUEUE_LIMIT = 32
+const MAX_CONCURRENT_UPLOADS = 4
+// Retained bodies are what a stalled owner costs in memory, not the row count:
+// the queued rows keep their prompt and response text only while their total
+// stays inside this budget, so with MAX_BODY an owner outage costs a few
+// megabytes instead of a few megabytes per queued row. It is a character count
+// because that is what MAX_BODY truncates and what a retained string occupies.
+export const USAGE_QUEUED_BODY_CHARS = 4 * 1024 * 1024
+
+interface PendingUpload {
+    row: UsageEntry
+    remote: RemoteUsageDb
+    upstream?: UpstreamTracker
+}
+
+const pendingUploads: PendingUpload[] = []
+let activeUploads = 0
+let drainScheduled = false
+let uploadsClosed = false
+let droppedRows = 0
+let shedBodies = 0
+
+/** Shutdown drops every row still queued and closes the queue, so a response
+ *  that closes after the signal cannot start a post either. Rows already on
+ *  the wire belong to UpstreamTracker, which drains or aborts them. Must run
+ *  before abortAll: a queued row posted after the tracker was aborted would be
+ *  on the wire untracked, and the exit would not wait for it. */
+export function dropPendingUploads (): void {
+    uploadsClosed = true
+    if (pendingUploads.length === 0) return
+    const dropped = pendingUploads.length
+    pendingUploads.length = 0
+    console.error(`shutdown: dropped ${dropped} queued usage row(s)`)
+}
+
+/** Owned db: insert in-process. Remote db: queue the row and upload it off the
+ *  response path, dropping it rather than ever waiting for the owner. A queued
+ *  row that never gets posted - queue full, owner down, process exiting - is
+ *  dropped on purpose, so no caller waits on delivery. */
 export function recordUsageEntry (entry: UsageEntry, config: RuntimeConfig, upstream?: UpstreamTracker): void {
-    if (config.dbPath === undefined) return // no store to record to
+    if (config.dbPath === undefined) return
     const row = withAliasedModel(entry, config.alias)
     const remote = parseRemoteDb(config.dbPath)
     if (remote === undefined) {
         recordUsage(row)
         return
     }
-    postUsageEntry(row, remote, upstream)
+    enqueueUpload(row, remote, upstream)
 }
 
 function withAliasedModel (entry: UsageEntry, alias: ModelAlias): UsageEntry {
     return {...entry, model: applyAlias(alias, entry.provider, entry.model)}
 }
 
-/** Send one already-aliased row to a remote usage API. Fire-and-forget: a
- *  failure logs and drops the row, exactly like a failed local insert always did. */
-function postUsageEntry (entry: UsageEntry, {url, key}: RemoteUsageDb, upstream?: UpstreamTracker): void {
-    const body = JSON.stringify(entry)
-    const target = resolveTarget(url, '/logs')
-    const request = target.isHttps ? https.request : http.request
-
-    const req = request({
-        hostname: target.hostname,
-        port: target.port,
-        path: target.path,
-        method: 'POST',
-        headers: {
-            'accept': 'application/json',
-            'authorization': `Bearer ${key}`,
-            'content-type': 'application/json',
-            'content-length': Buffer.byteLength(body).toString(),
-        },
-    }, (res) => {
-        res.resume()
-        if ((res.statusCode ?? 0) >= 300) {
-            console.error(`usage row ${entry.requestId} rejected by ${target.origin}: HTTP ${res.statusCode}`)
+function enqueueUpload (row: UsageEntry, remote: RemoteUsageDb, upstream?: UpstreamTracker): void {
+    if (uploadsClosed) {
+        console.error(`usage row ${row.requestId} dropped: shutting down`)
+        return
+    }
+    if (pendingUploads.length >= USAGE_QUEUE_LIMIT) {
+        droppedRows += 1
+        if (droppedRows === 1 || droppedRows % 100 === 0) {
+            console.error(`usage upload queue full: dropped ${droppedRows} row(s)`)
         }
-    })
+        return
+    }
+    pendingUploads.push({row, remote, upstream})
+    logShedBodies(shedQueuedBodies(pendingUploads, USAGE_QUEUED_BODY_CHARS))
+    scheduleDrain()
+}
 
+function logShedBodies (shed: number): void {
+    if (shed === 0) return
+    shedBodies += shed
+    if (shedBodies === 1 || shedBodies % 100 === 0) {
+        console.error(`usage upload queue shed bodies from ${shedBodies} row(s)`)
+    }
+}
+
+function rowBodyChars (row: UsageEntry): number {
+    return (row.requestBody?.length ?? 0) + (row.responseBody?.length ?? 0)
+}
+
+function queuedBodyChars (queue: PendingUpload[]): number {
+    let total = 0
+    for (const pending of queue) total += rowBodyChars(pending.row)
+    return total
+}
+
+/** Shed the newest queued rows' bodies until their total fits the budget,
+ *  keeping the oldest rows' logs whole: the oldest are next onto the wire and
+ *  stop costing memory anyway, so shedding them would only riddle the rows that
+ *  do get stored. Shedding on retained size rather than row count keeps a burst
+ *  of completions whole when its bodies are small. A whole row's bodies go,
+ *  never half a log. */
+function shedQueuedBodies (queue: PendingUpload[], budgetChars: number): number {
+    let retained = queuedBodyChars(queue)
+    let shed = 0
+    for (let i = queue.length - 1; i >= 0 && retained > budgetChars; i--) {
+        const chars = rowBodyChars(queue[i].row)
+        if (chars === 0) continue
+        queue[i].row = {...queue[i].row, requestBody: undefined, responseBody: undefined}
+        retained -= chars
+        shed += 1
+    }
+    return shed
+}
+
+// Serializing and sending must not ride the response that just closed.
+function scheduleDrain (): void {
+    if (drainScheduled) return
+    drainScheduled = true
+    setTimeout(drainUploads, 0)
+}
+
+/** One row per tick: serializing a row can cost MAX_BODY, so filling all four
+ *  slots in a single tick would stall the event loop for four rows' worth. The
+ *  remaining slots are filled by later ticks and by each settle. */
+function drainUploads (): void {
+    drainScheduled = false
+    if (pendingUploads.length === 0 || activeUploads >= MAX_CONCURRENT_UPLOADS) return
+    activeUploads += 1
+    postUsageEntry(pendingUploads.shift()!, () => {
+        activeUploads -= 1
+        if (pendingUploads.length > 0) scheduleDrain()
+    })
+    if (pendingUploads.length > 0 && activeUploads < MAX_CONCURRENT_UPLOADS) scheduleDrain()
+}
+
+/** Post one queued row. `onSettled` runs exactly once, however the post ends -
+ *  a setup failure caught below settles the slot instead of leaking it. */
+function postUsageEntry ({row, remote: {url, key}, upstream}: PendingUpload, onSettled: () => void): void {
     let settled = false
-    const untrack = upstream?.track(() => req.destroy(new Error('aborted before the owner answered')))
+    let untrack: (() => void) | undefined
     const settle = (): void => {
         if (settled) return
         settled = true
         untrack?.()
+        onSettled()
     }
 
-    req.on('close', settle)
-    req.setTimeout(USAGE_REQUEST_TIMEOUT_MS, () => {
-        req.destroy(new Error(`usage API ${target.origin} timed out after ${USAGE_REQUEST_TIMEOUT_MS}ms`))
-    })
-    req.on('error', (e: Error) => {
+    try {
+        const body = JSON.stringify(row)
+        const target = resolveTarget(url, '/logs')
+        const request = target.isHttps ? https.request : http.request
+
+        const req = request({
+            hostname: target.hostname,
+            port: target.port,
+            path: target.path,
+            method: 'POST',
+            // A fresh connection per row, deliberately not the shared keep-alive
+            // pool: a pooled socket the owner has already closed fails on the
+            // write with ECONNRESET, and this path never replays a row, so the
+            // log line would be lost for a handshake's worth of saving.
+            agent: false,
+            headers: {
+                'accept': 'application/json',
+                'authorization': `Bearer ${key}`,
+                'content-type': 'application/json',
+                'content-length': Buffer.byteLength(body).toString(),
+            },
+        }, (res) => {
+            res.resume()
+            if ((res.statusCode ?? 0) >= 300) {
+                console.error(`usage row ${row.requestId} rejected by ${target.origin}: HTTP ${res.statusCode}`)
+            }
+        })
+
+        untrack = upstream?.track(() => req.destroy(new Error('aborted before the owner answered')))
+
+        req.on('close', settle)
+        req.setTimeout(USAGE_REQUEST_TIMEOUT_MS, () => {
+            req.destroy(new Error(`usage API ${target.origin} timed out after ${USAGE_REQUEST_TIMEOUT_MS}ms`))
+        })
+        req.on('error', (e: Error) => {
+            settle()
+            console.error(`usage row ${row.requestId} not stored (${target.origin}): ${e.message}`)
+        })
+        req.end(body)
+    } catch (e) {
         settle()
-        console.error(`usage row ${entry.requestId} not stored (${target.origin}): ${e.message}`)
-    })
-    req.end(body)
+        console.error(`usage row ${row.requestId} not stored: ${e instanceof Error ? e.message : String(e)}`)
+    }
 }
 
 export function forwardToRemoteDb (handler: RequestHandler | Route[]): Route[] {

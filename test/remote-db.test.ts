@@ -4,9 +4,10 @@
 
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
+import type {ServerResponse} from 'http'
 import {displayDbPath, loadConfig, parseConfig, parseRemoteDb, printServerConfig, resolveDbPath, type RuntimeConfig} from '../lib/config'
 import {createUpstreamTracker} from '../lib/server/helper'
-import {recordUsageEntry} from '../lib/server/logs/helper'
+import {MAX_BODY, USAGE_QUEUE_LIMIT, USAGE_QUEUED_BODY_CHARS, dropPendingUploads, recordUsageEntry} from '../lib/server/logs/helper'
 import type {UsageEntry} from '../lib/server/logs/db'
 import {captureExit, delay, getFreePort, startCrServer, startMockBackend, stubConsoleError, writeTempConfig} from './helpers'
 
@@ -38,6 +39,20 @@ const sampleEntry = (): UsageEntry => ({
     model: 'm',
     inputTokens: 3,
 })
+
+const numberedEntry = (index: number, over: Partial<UsageEntry> = {}): UsageEntry => ({
+    ...sampleEntry(),
+    requestId: `req-${index}`,
+    ...over,
+})
+
+function answerAfter (res: ServerResponse, ms: number, onAnswer?: () => void): void {
+    setTimeout(() => {
+        onAnswer?.()
+        res.writeHead(204)
+        res.end()
+    }, ms)
+}
 
 async function waitFor (predicate: () => boolean, timeoutMs = 2000): Promise<void> {
     const deadline = Date.now() + timeoutMs
@@ -323,5 +338,162 @@ test('status reports a remote usage db', async () => {
         assert.equal(json.upstream, undefined)
     } finally {
         await server.close()
+    }
+})
+
+test('uploads stay bounded: at most four rows are on the wire at once', async () => {
+    const holder = {inFlight: 0, peak: 0}
+    const owner = await startMockBackend((_req, res) => {
+        holder.inFlight += 1
+        holder.peak = Math.max(holder.peak, holder.inFlight)
+        answerAfter(res, 40, () => {
+            holder.inFlight -= 1
+        })
+    })
+    const errors = stubConsoleError()
+    try {
+        for (let i = 0; i < 12; i++) {
+            recordUsageEntry(numberedEntry(i), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`))
+        }
+        await waitFor(() => owner.requests.length === 12, 5000)
+    } finally {
+        errors.restore()
+        await owner.close()
+    }
+    assert.ok(holder.peak <= 4, `uploads ran ${holder.peak} at once`)
+    assert.ok(holder.peak > 1, 'uploads are not serialized one at a time')
+})
+
+test('queue pressure sheds the newest rows\' bodies, never a row', async () => {
+    const owner = await startMockBackend((_req, res) => answerAfter(res, 40))
+    const errors = stubConsoleError()
+    const prompt = 'p'.repeat(MAX_BODY)
+    const answer = 'a'.repeat(MAX_BODY)
+    // bodies are shed on retained size, so this burst has to outgrow the budget
+    const keptRows = Math.floor(USAGE_QUEUED_BODY_CHARS / (prompt.length + answer.length))
+    try {
+        for (let i = 0; i < 6; i++) {
+            recordUsageEntry(
+                numberedEntry(i, {requestBody: prompt, responseBody: answer}),
+                remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`),
+            )
+        }
+        await waitFor(() => owner.requests.length === 6, 15_000)
+        assert.ok(errors.errors.some(args => String(args[0]).includes('shed')), 'shedding is logged')
+    } finally {
+        errors.restore()
+        await owner.close()
+    }
+    const rows = owner.requests.map(r => JSON.parse(r.body) as UsageEntry)
+    const byId = new Map(rows.map(row => [row.requestId, row]))
+    assert.deepEqual(
+        [...byId.keys()].sort(),
+        [0, 1, 2, 3, 4, 5].map(i => `req-${i}`),
+        'every row still reaches the owner',
+    )
+    // four uploads are in flight at once, so rows land out of order: shed policy
+    // is asserted per row id, not by arrival position
+    const keptRequest = [0, 1, 2, 3, 4, 5].map(i => byId.get(`req-${i}`)!.requestBody === prompt)
+    assert.deepEqual(keptRequest, [0, 1, 2, 3, 4, 5].map(i => i < keptRows), 'the rows next onto the wire keep their bodies whole')
+    const keptResponse = [0, 1, 2, 3, 4, 5].map(i => byId.get(`req-${i}`)!.responseBody === answer)
+    assert.deepEqual(keptResponse, keptRequest, 'a shed row loses both bodies rather than becoming half a log')
+})
+
+test('a small burst keeps every body regardless of queue depth', async () => {
+    const owner = await startMockBackend((_req, res) => answerAfter(res, 40))
+    const errors = stubConsoleError()
+    try {
+        for (let i = 0; i < 10; i++) {
+            recordUsageEntry(
+                numberedEntry(i, {requestBody: 'prompt', responseBody: 'answer'}),
+                remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`),
+            )
+        }
+        await waitFor(() => owner.requests.length === 10, 5000)
+        assert.ok(!errors.errors.some(args => String(args[0]).includes('shed')), 'a burst inside the budget sheds nothing')
+    } finally {
+        errors.restore()
+        await owner.close()
+    }
+    const rows = owner.requests.map(r => JSON.parse(r.body) as UsageEntry)
+    assert.ok(rows.every(row => row.requestBody === 'prompt'), 'small bodies are not shed for queue depth alone')
+    assert.ok(rows.every(row => row.responseBody === 'answer'))
+})
+
+test('a full queue drops new rows instead of growing', async () => {
+    const owner = await startMockBackend((_req, res) => answerAfter(res, 60))
+    const errors = stubConsoleError()
+    try {
+        for (let i = 0; i < USAGE_QUEUE_LIMIT + 8; i++) {
+            recordUsageEntry(numberedEntry(i), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`))
+        }
+        await waitFor(() => owner.requests.length >= USAGE_QUEUE_LIMIT, 10_000)
+        await delay(100)
+    } finally {
+        errors.restore()
+        await owner.close()
+    }
+    assert.equal(owner.requests.length, USAGE_QUEUE_LIMIT, 'the queue holds a bounded number of rows')
+    assert.ok(errors.errors.some(args => String(args[0]).includes('queue full')), 'a dropped row is logged')
+})
+
+test('an unreachable owner empties the queue and never stalls a later row', async () => {
+    const deadPort = await getFreePort()
+    const errors = stubConsoleError()
+    try {
+        for (let i = 0; i < 6; i++) {
+            recordUsageEntry(numberedEntry(i), remoteConfig(`upstream:http://127.0.0.1:${deadPort}#${OWNER_KEY}`))
+        }
+        await waitFor(() => countNotStored(errors.errors) === 6, 5000)
+        assert.equal(countNotStored(errors.errors), 6, 'a refused connection drops each row with a log line, no retry')
+
+        const owner = await startMockBackend((_req, res) => answerAfter(res, 10))
+        try {
+            recordUsageEntry(numberedEntry(6), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`))
+            await waitFor(() => owner.requests.length === 1, 5000)
+            assert.equal(owner.requests.length, 1, 'a failed owner does not wedge the queue')
+        } finally {
+            await owner.close()
+        }
+    } finally {
+        errors.restore()
+    }
+})
+
+function countNotStored (errors: unknown[][]): number {
+    return errors.filter(args => String(args[0]).includes('not stored')).length
+}
+
+// Last in this file: it closes the upload queue for the rest of the process,
+// which is what a shutdown does.
+test('shutdown drops the queued rows and closes the queue', async () => {
+    const owner = await startMockBackend(() => {}) // reads the rows, never answers
+    const upstream = createUpstreamTracker()
+    const errors = stubConsoleError()
+    try {
+        for (let i = 0; i < 6; i++) {
+            recordUsageEntry(numberedEntry(i), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`), upstream)
+        }
+        await waitFor(() => owner.requests.length === 4, 5000)
+        assert.equal(upstream.size(), 4, 'the rows on the wire are tracked')
+
+        dropPendingUploads()
+        assert.equal(upstream.size(), 4, 'dropping the backlog leaves the rows on the wire alone')
+        assert.ok(
+            errors.errors.some(args => String(args[0]).includes('dropped 2 queued usage row(s)')),
+            'the dropped backlog is logged with its count',
+        )
+
+        recordUsageEntry(numberedEntry(99), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`), upstream)
+        await delay(50)
+        assert.equal(owner.requests.length, 4, 'a row recorded during shutdown is not posted')
+        assert.ok(
+            errors.errors.some(args => String(args[0]).includes('req-99') && String(args[0]).includes('shutting down')),
+            'a row dropped because the process is exiting is logged',
+        )
+    } finally {
+        errors.restore()
+        upstream.abortAll()
+        await owner.close()
     }
 })
