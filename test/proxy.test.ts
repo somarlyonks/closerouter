@@ -1,13 +1,27 @@
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
 import {createServer, request, IncomingMessage, ServerResponse} from 'http'
-import type {IncomingHttpHeaders} from 'http'
+import type {ClientRequest, IncomingHttpHeaders} from 'http'
 import type {AddressInfo} from 'net'
-import {proxyRequest, proxyGetRequest} from '../lib/proxy'
+import {proxyRequest, proxyGetRequest, isStalePooledSocketFailure} from '../lib/proxy'
 import type {RequestContext} from '../lib/router'
 import type {ResponseLog} from '../lib/server/logs/helper'
 import {createUpstreamTracker, applyCors, type UpstreamTracker} from '../lib/server/helper'
 import {startMockBackend, sampleConfig, delay} from './helpers'
+
+/** Fill the shared globalAgent pool with `count` idle keep-alive sockets so
+ *  the proxy's next upstream request reuses a pooled socket. */
+async function prewarmPooledSockets (port: number, count: number = 1): Promise<void> {
+    await Promise.all(Array.from({length: count}, () => new Promise<void>((resolve, reject) => {
+        const req = request({hostname: '127.0.0.1', port, path: '/warm', method: 'GET'}, (res) => {
+            res.resume()
+            res.on('end', () => resolve())
+        })
+        req.on('error', reject)
+        req.end()
+    })))
+    await delay(10)
+}
 
 interface FrontendOpts {
     baseUrl: string
@@ -278,6 +292,198 @@ test('proxyRequest returns 502 when the backend is unreachable', async () => {
         assert.match(json.error.message, /Backend request failed/)
     } finally {
         await frontend.close()
+    }
+})
+
+test('isStalePooledSocketFailure only accepts ECONNRESET/EPIPE on a reused socket before response', () => {
+    const reset = Object.assign(new Error('socket hang up'), {code: 'ECONNRESET'})
+    const pipe = Object.assign(new Error('write EPIPE'), {code: 'EPIPE'})
+    const reused = {reusedSocket: true} as ClientRequest
+    const fresh = {reusedSocket: false} as ClientRequest
+    assert.equal(isStalePooledSocketFailure(reset, reused, false), true)
+    assert.equal(isStalePooledSocketFailure(pipe, reused, false), true)
+    assert.equal(isStalePooledSocketFailure(reset, reused, true), false)
+    assert.equal(isStalePooledSocketFailure(pipe, reused, true), false)
+    assert.equal(isStalePooledSocketFailure(reset, fresh, false), false)
+    assert.equal(isStalePooledSocketFailure(pipe, fresh, false), false)
+    assert.equal(isStalePooledSocketFailure(new Error('boom'), reused, false), false)
+})
+
+test('proxyRequest retries once on a fresh socket when pooled sockets are stale', async () => {
+    let warmRequests = 0
+    let retried = 0
+    const pooledPorts = new Set<number>()
+    let retryPort: number | undefined
+    const upstream = createUpstreamTracker()
+    let idleBeforeRetry = false
+    const backend = await startMockBackend((req, res) => {
+        const remotePort = req.socket.remotePort
+        if (req.url === '/warm') {
+            warmRequests += 1
+            if (remotePort !== undefined) pooledPorts.add(remotePort)
+            // Keep two warm requests overlapping so globalAgent opens two sockets.
+            setTimeout(() => {
+                res.writeHead(200, {'content-type': 'text/plain'})
+                res.end('warm')
+            }, 15)
+            return
+        }
+        if (remotePort !== undefined && pooledPorts.has(remotePort)) {
+            upstream.whenIdle(() => {
+                if (retried === 0) idleBeforeRetry = true
+            })
+            req.socket.destroy()
+            return
+        }
+        retried += 1
+        retryPort = remotePort
+        res.writeHead(200, {'content-type': 'text/plain'})
+        res.end('retried')
+    })
+    const frontend = await startProxyFrontend({baseUrl: backend.baseUrl, apiKey: 'k', path: '/x', upstream})
+    try {
+        await prewarmPooledSockets(Number(new URL(backend.baseUrl).port), 2)
+        assert.equal(warmRequests, 2)
+        assert.equal(pooledPorts.size, 2)
+        const res = await fetch(`http://127.0.0.1:${frontend.port}/x`, {method: 'POST', body: '{"m":1}'})
+        assert.equal(res.status, 200)
+        assert.equal(await res.text(), 'retried')
+        await new Promise<void>(resolve => upstream.whenIdle(resolve))
+        assert.equal(retried, 1)
+        assert.equal(idleBeforeRetry, false)
+        assert.ok(retryPort !== undefined && !pooledPorts.has(retryPort))
+    } finally {
+        await frontend.close()
+        await backend.close()
+    }
+})
+
+test('proxyRequest answers 502 when the retried attempt also fails', async () => {
+    let requests = 0
+    const backend = await startMockBackend((req, res) => {
+        requests += 1
+        if (requests === 1) {
+            res.writeHead(200, {'content-type': 'text/plain'})
+            res.end('warm')
+            return
+        }
+        req.socket.destroy()
+    })
+    const frontend = await startProxyFrontend({baseUrl: backend.baseUrl, apiKey: 'k', path: '/x'})
+    try {
+        await prewarmPooledSockets(Number(new URL(backend.baseUrl).port))
+        const res = await fetch(`http://127.0.0.1:${frontend.port}/x`, {method: 'POST', body: '{}'})
+        assert.equal(res.status, 502)
+        const json = await res.json() as {error: {type: string}}
+        assert.equal(json.error.type, 'proxy_error')
+        // the retry goes out on a fresh socket, so it is not replayed again
+        assert.equal(requests, 3)
+    } finally {
+        await frontend.close()
+        await backend.close()
+    }
+})
+
+test('proxyRequest does not retry when aborted during shutdown on a reused socket', async () => {
+    let apiRequests = 0
+    let releaseFirst!: () => void
+    const firstArrived = new Promise<void>((resolve) => {
+        releaseFirst = resolve
+    })
+    const backend = await startMockBackend((req, res) => {
+        if (req.url === '/warm') {
+            res.writeHead(200, {'content-type': 'text/plain'})
+            res.end('warm')
+            return
+        }
+        apiRequests += 1
+        releaseFirst()
+        // hold open so upstream.abortAll() tears down the reused socket before headers
+    })
+    const upstream = createUpstreamTracker()
+    const frontend = await startProxyFrontend({baseUrl: backend.baseUrl, apiKey: 'k', path: '/x', upstream})
+    try {
+        await prewarmPooledSockets(Number(new URL(backend.baseUrl).port))
+        const pending = fetch(`http://127.0.0.1:${frontend.port}/x`, {method: 'POST', body: '{}'})
+        await firstArrived
+        assert.equal(upstream.size(), 1)
+        upstream.abortAll()
+        const res = await pending
+        assert.equal(res.status, 502)
+        await delay(20)
+        assert.equal(apiRequests, 1)
+        assert.equal(upstream.size(), 0)
+    } finally {
+        await frontend.close()
+        await backend.close()
+    }
+})
+
+test('proxyGetRequest retries once on a fresh socket when a pooled socket is stale', async () => {
+    let modelRequests = 0
+    const pooledPorts = new Set<number>()
+    const upstream = createUpstreamTracker()
+    let idleBeforeRetry = false
+    const backend = await startMockBackend((req, res) => {
+        const remotePort = req.socket.remotePort
+        if (req.url === '/warm') {
+            if (remotePort !== undefined) pooledPorts.add(remotePort)
+            res.writeHead(200, {'content-type': 'text/plain'})
+            res.end('warm')
+            return
+        }
+        modelRequests += 1
+        if (remotePort !== undefined && pooledPorts.has(remotePort)) {
+            upstream.whenIdle(() => {
+                if (modelRequests < 2) idleBeforeRetry = true
+            })
+            req.socket.destroy()
+            return
+        }
+        res.writeHead(200, {'content-type': 'application/json'})
+        res.end('{"data":[]}')
+    })
+    try {
+        await prewarmPooledSockets(Number(new URL(backend.baseUrl).port))
+        const {statusCode, body} = await proxyGetRequest(backend.baseUrl, 'k', '/models', upstream)
+        assert.equal(statusCode, 200)
+        assert.equal(body, '{"data":[]}')
+        assert.equal(modelRequests, 2)
+        assert.equal(idleBeforeRetry, false)
+        assert.equal(upstream.size(), 0)
+    } finally {
+        await backend.close()
+    }
+})
+
+test('proxyGetRequest does not retry when aborted during shutdown on a reused socket', async () => {
+    let modelRequests = 0
+    let onArrived!: () => void
+    const arrived = new Promise<void>((resolve) => {
+        onArrived = resolve
+    })
+    const backend = await startMockBackend((req, res) => {
+        if (req.url === '/warm') {
+            res.writeHead(200, {'content-type': 'text/plain'})
+            res.end('warm')
+            return
+        }
+        modelRequests += 1
+        onArrived()
+    })
+    const upstream = createUpstreamTracker()
+    try {
+        await prewarmPooledSockets(Number(new URL(backend.baseUrl).port))
+        const pending = proxyGetRequest(backend.baseUrl, 'k', '/models', upstream)
+        await arrived
+        assert.equal(upstream.size(), 1)
+        upstream.abortAll()
+        await assert.rejects(pending, /socket hang up|ECONNRESET/i)
+        await delay(20)
+        assert.equal(modelRequests, 1)
+        assert.equal(upstream.size(), 0)
+    } finally {
+        await backend.close()
     }
 })
 
