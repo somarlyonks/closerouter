@@ -154,3 +154,63 @@ test('a stray argument to a non-test command is rejected', () => {
     assert.equal(res.status, 1)
     assert.match(res.stderr, /unexpected argument: ignored-extra/i)
 })
+
+test('version prints the package version without needing a config file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cr-cli-'))
+    try {
+        const res = runTestCommand(['version'], dir)
+        assert.equal(res.status, 0, res.stderr)
+        assert.match(res.stdout.trim(), /^\d+\.\d+\.\d+/)
+    } finally {
+        await rm(dir, {recursive: true, force: true})
+    }
+})
+
+test('help prints usage without needing a config file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cr-cli-'))
+    try {
+        const res = runTestCommand(['help'], dir)
+        assert.equal(res.status, 0, res.stderr)
+        assert.match(res.stdout, /Usage:/)
+    } finally {
+        await rm(dir, {recursive: true, force: true})
+    }
+})
+
+test('an unknown command is rejected without needing a config file', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cr-cli-'))
+    try {
+        const res = runTestCommand(['bogus'], dir)
+        assert.equal(res.status, 1)
+        assert.match(res.stderr, /Unknown command: bogus/)
+    } finally {
+        await rm(dir, {recursive: true, force: true})
+    }
+})
+
+test('-c without a value is rejected', () => {
+    const res = runTestCommand(['test', '-c'])
+    assert.equal(res.status, 1)
+    assert.match(res.stderr, /Missing value for -c/)
+})
+
+test('test command accepts --config=<path>', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'cr-cli-'))
+    try {
+        const configPath = join(dir, 'closerouter.json')
+        await writeFile(configPath, JSON.stringify({
+            providers: {p: {base_url: 'http://x', api_key: 'k'}},
+        }))
+        const res = runTestCommand(['test', `--config=${configPath}`])
+        assert.equal(res.status, 0, res.stderr)
+        assert.equal(res.stdout, '')
+    } finally {
+        await rm(dir, {recursive: true, force: true})
+    }
+})
+
+test('db command reports the sqlite version', () => {
+    const res = runTestCommand(['db'])
+    assert.equal(res.status, 0, res.stderr)
+    assert.match(res.stdout, /^sqlite \d+\.\d+\.\d+ ok/)
+})

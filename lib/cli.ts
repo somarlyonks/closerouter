@@ -225,21 +225,25 @@ async function main (): Promise<void> {
         process.exit(0)
     }
 
-    const config: RuntimeConfig = loadConfig(configPath)
-
-    const isServer = command === undefined || command === 'server'
-
-    if (isServer) {
-        if (detach) {
-            startDetached(configPath)
-            printServerConfig(config)
-            process.exit(0)
-        }
-
-        runServer(config)
+    if (command !== undefined && command !== 'server') {
+        runCommand(command)
         return
     }
 
+    const config: RuntimeConfig = loadConfig(configPath)
+
+    if (detach) {
+        startDetached(configPath)
+        printServerConfig(config)
+        process.exit(0)
+    }
+
+    runServer(config)
+}
+
+/** Commands that answer without a config: version, help, db and the unknown
+ *  command diagnostic must work in any directory. */
+function runCommand (command: string): void {
     switch (command) {
         case 'version':
         case '--version':
