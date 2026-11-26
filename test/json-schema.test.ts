@@ -40,6 +40,10 @@ test('rejects a non-object root', () => {
     assert.deepEqual(messages(validate('nope')), ['must be an object'])
 })
 
+test('reports a non-object schema instead of throwing', () => {
+    assert.deepEqual(validateSchema('nope', {}), [{path: '', message: 'schema is not an object'}])
+})
+
 test('rejects unknown top-level properties (additionalProperties: false)', () => {
     const issues = validate({providers: {}, pruvders: {}})
     assert.deepEqual(messages(issues).filter(m => m.includes('pruvders')), ['pruvders is not an allowed property'])

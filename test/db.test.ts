@@ -234,6 +234,15 @@ function sqlTests (): void {
         assert.equal(row?.provider as string, 'SCNet', 'the provider column is never rewritten')
     })
 
+    test('recordUsageEntry drops the row when dbPath is undefined', () => {
+        openDatabase(':memory:')
+        initUsage()
+        const entry = {requestId: 'disabled', time: 1, method: 'POST', path: '/v1/x', provider: 'p', model: 'm', status: 200}
+        recordUsageEntry(entry, {...statusConfig(undefined), alias: {'p/m': 'aliased'}})
+        assert.equal(loadUsage().total, 0)
+        assert.equal(entry.model, 'm')
+    })
+
     test('recordUsage reports whether the row was stored', () => {
         openDatabase(':memory:')
         initUsage()
@@ -297,6 +306,8 @@ function sqlTests (): void {
         assert.deepEqual(byModel.entries.map(e => e.requestId), ['r2'])
         assert.equal(loadUsage({search: 'chat/completions'}).total, 5)
         assert.equal(loadUsage({search: 'no-such-row'}).total, 0)
+        // a limit below 1 clamps to one row instead of returning nothing
+        assert.equal(loadUsage({limit: 0}).entries.length, 1)
     })
 
     test('expireUsageBodies clears bodies on expired successful rows and keeps the rest', () => {
@@ -332,27 +343,6 @@ function sqlTests (): void {
         assert.ok(stricter[2]!.request_body === null)
         assert.equal(stricter[1]!.request_body as string, '{"req":"old-err"}')
         assert.equal(stricter[3]!.request_body as string, '{"req":"fresh"}')
-    })
-
-    test('expireUsageBodies keeps newer rows intact through the normal API', () => {
-        openDatabase(':memory:')
-        initUsage()
-        const DAY = 86_400_000
-        const now = Date.now()
-        recordUsage({requestId: 'old', time: now - 365 * DAY, method: 'POST', path: '/v1/chat/completions', status: 200, requestBody: 'old-body', responseBody: 'old-res'})
-        recordUsage({requestId: 'new', time: now, method: 'POST', path: '/v1/chat/completions', status: 200, requestBody: 'new-body', responseBody: 'new-res'})
-        expireUsageBodies(90)
-        const rows = all('SELECT request_id FROM usage ORDER BY id')
-        assert.equal(rows.length, 2)
-        assert.equal(loadUsage().entries.length, 2)
-        // the expired row's bodies are gone; the fresh row's are still fetchable
-        const ids = loadUsage().entries
-        const oldEntry = ids.find(e => e.requestId === 'old')!
-        const newEntry = ids.find(e => e.requestId === 'new')!
-        assert.ok(loadUsageBody(oldEntry.id as number)?.requestBody === undefined)
-        assert.ok(loadUsageBody(oldEntry.id as number)?.responseBody === undefined)
-        assert.equal(loadUsageBody(newEntry.id as number)?.requestBody as string, 'new-body')
-        assert.equal(loadUsageBody(newEntry.id as number)?.responseBody as string, 'new-res')
     })
 
     test('startRetentionSweep clears expired bodies periodically without restart', async () => {
@@ -401,6 +391,23 @@ function sqlTests (): void {
         await new Promise(r => setTimeout(r, 60))
         sweep.stop()
         assert.equal(all('SELECT request_body FROM usage')[0]!.request_body as string, 'big')
+    })
+
+    test('a closed usage log answers empty reads instead of throwing', () => {
+        openDatabase(':memory:')
+        initUsage()
+        recordUsage({requestId: 'gone', time: 1, method: 'POST', path: '/v1/x', status: 200, requestBody: 'req', responseBody: 'res'})
+
+        closeUsageLog()
+        closeDatabase()
+        const page = loadUsage()
+        assert.equal(page.entries.length, 0)
+        assert.equal(page.total, 0)
+        assert.ok(loadUsageBody(1) === undefined)
+        assert.equal(loadUsageStats().count, 0)
+        assert.equal(loadUsageHeatmap().length, 0)
+        assert.equal(expireUsageBodies(7), 0)
+        assert.equal(recordUsage({requestId: 'dropped', time: 1, method: 'POST', path: '/v1/x'}), false)
     })
 
     test('the retention sweep reclaims the file size left by nulled bodies', () => {

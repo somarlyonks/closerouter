@@ -191,7 +191,7 @@ test('loadConfig preserves SQLite special database names', async () => {
     }
 })
 
-test('loadConfig keeps an absolute db path and rejects "" (in-memory was dropped)', async () => {
+test('loadConfig keeps an absolute db path and rejects an empty string', async () => {
     const abs = resolve('/tmp', 'abs.db')
     const withAbs = await writeTempConfig({
         db: abs,

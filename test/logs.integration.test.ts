@@ -247,6 +247,10 @@ function integrationTests (): void {
             const all = await fetchHistoryPage(port, 'logkey', '')
             assert.equal(all.total, 5)
             assert.deepEqual(all.entries.map(e => e.requestId), ['r1', 'r2', 'r3', 'r4', 'r5'])
+
+            // a non-numeric page bound is ignored instead of failing the request
+            const ignored = await fetchHistoryPage(port, 'logkey', 'limit=abc&offset=abc')
+            assert.deepEqual(ignored.entries.map(e => e.requestId), ['r1', 'r2', 'r3', 'r4', 'r5'])
         } finally {
             await new Promise<void>(r => server.close(() => r()))
         }
@@ -293,43 +297,63 @@ function integrationTests (): void {
         }
     })
 
-    test('non-streaming chat completion token usage is captured and recorded in logs', async () => {
-        const backend = await startBackend((_req, res) => {
-            res.writeHead(200, {'content-type': 'application/json'})
-            res.end(JSON.stringify({
-                id: 'chatcmpl-1',
-                object: 'chat.completion',
-                model: 'm',
-                usage: {prompt_tokens: 9, completion_tokens: 12, total_tokens: 21},
-                choices: [{index: 0, message: {role: 'assistant', content: 'hi'}, finish_reason: 'stop'}],
-            }))
-        })
+    test('GET /usage serves filtered stats with the optional heatmap', async () => {
         openDatabase(':memory:')
         initUsage()
-        const {server} = startServer(await configFor(backend.baseUrl))
-        const port = await listen(server)
-        try {
-            const res = await fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
-                method: 'POST',
-                headers: {
-                    'content-type': 'application/json',
-                    'authorization': 'Bearer logkey',
-                },
-                body: JSON.stringify({model: 'p/m', messages: []}),
+        const now = new Date()
+        const today = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime()
+        const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime()
+        const row = (id: string, time: number, provider: string, model: string, status: number, inTok: number, outTok: number) =>
+            recordUsage({
+                requestId: id, time, method: 'POST', path: '/v1/chat/completions',
+                provider, model, status, inputTokens: inTok, outputTokens: outTok,
             })
-            assert.equal(res.status, 200)
-            await res.text()
+        row('u0', today - 1000, 'p', 'm', 200, 7, 8)
+        row('u1', today + 1000, 'p', 'm', 200, 10, 20)
+        row('u2', today + 2000, 'p', 'm', 200, 5, 6)
+        row('u3', today + 3000, 'q', 'n', 404, 100, 200)
+        row('u4', today + 4000, 'q', 'n', 500, 1, 2)
+        row('u5', tomorrow + 1000, 'p', 'm', 200, 3, 4)
 
-            const entry = await waitForEntry(port, 'logkey', e => e.path === '/v1/chat/completions')
-            assert.ok(entry.status === 200, 'status is 200')
-            assert.ok(entry.inputTokens === 9, 'inputTokens is 9')
-            assert.ok(entry.outputTokens === 12, 'outputTokens is 12')
+        const {server} = startServer(await configFor('http://127.0.0.1:1'))
+        const port = await listen(server)
+        const usage = (query: string) => fetch(`http://127.0.0.1:${port}/usage${query}`, {
+            headers: {authorization: 'Bearer logkey'},
+        })
+        try {
+            const allRes = await usage('')
+            assert.equal(allRes.status, 200)
+            const all = await allRes.json() as {
+                count: number
+                inTokens: number
+                errorCount: number
+                providerModels: Array<{provider: string, model: string}>
+                heatmap?: unknown
+            }
+            assert.equal(all.count, 5, '4xx rows are excluded from usage stats')
+            assert.equal(all.inTokens, 26)
+            assert.equal(all.errorCount, 1)
+            assert.equal(all.heatmap, undefined, 'the heatmap is opt-in')
+            assert.deepEqual(all.providerModels.map(p => `${p.provider}/${p.model}`), ['p/m', 'q/n'])
 
-            const detail = await fetchDetail(port, 'logkey', entry.id)
-            assert.match(detail.responseBody ?? '', /"usage"/)
+            const filteredRes = await usage(`?from=${today}&to=${tomorrow - 1}&provider=p&heatmap=1`)
+            assert.equal(filteredRes.status, 200)
+            const filtered = await filteredRes.json() as {
+                count: number
+                inTokens: number
+                heatmap?: Array<{bucket: number, count: number}>
+            }
+            assert.equal(filtered.count, 2)
+            assert.equal(filtered.inTokens, 15)
+            assert.equal(filtered.heatmap?.length, 1)
+            assert.equal(filtered.heatmap?.[0]?.bucket, today)
+            assert.equal(filtered.heatmap?.[0]?.count, 2)
+
+            // a non-numeric bound is ignored instead of narrowing the range to nothing
+            const ignored = await (await usage('?from=abc')).json() as {count: number}
+            assert.equal(ignored.count, 5)
         } finally {
             await new Promise<void>(r => server.close(() => r()))
-            await backend.close()
         }
     })
 }

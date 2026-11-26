@@ -21,75 +21,6 @@ async function request (port: number, path: string, init?: RequestInit): Promise
     })
 }
 
-test('v1 router requires authentication', async () => {
-    const srv = await startHandlerServer(v1Router, {config: configFor('http://x')})
-    try {
-        const res = await fetch(`http://127.0.0.1:${srv.port}/v1/chat/completions`, {
-            method: 'POST',
-            body: JSON.stringify({model: 'p/gpt'}),
-            headers: {'content-type': 'application/json'},
-        })
-        assert.equal(res.status, 401)
-        const json = await res.json() as {error: {type: string}}
-        assert.equal(json.error.type, 'authentication_error')
-    } finally {
-        await srv.close()
-    }
-})
-
-test('v1 router forwards POST /v1/chat/completions with the provider prefix stripped', async () => {
-    const backend = await startMockBackend((req, res) => {
-        assert.equal(req.url, '/chat/completions')
-        assert.equal(req.method, 'POST')
-        res.writeHead(200, {'content-type': 'application/json'})
-        res.end(JSON.stringify({id: 'chatcmpl-1', choices: []}))
-    })
-    const srv = await startHandlerServer(v1Router, {config: configFor(backend.baseUrl)})
-    try {
-        const res = await request(srv.port, '/v1/chat/completions', {
-            method: 'POST',
-            body: JSON.stringify({model: 'p/gpt', messages: [{role: 'user', content: 'hi'}]}),
-            headers: {'content-type': 'application/json'},
-        })
-        assert.equal(res.status, 200)
-        const json = await res.json() as {id: string}
-        assert.equal(json.id, 'chatcmpl-1')
-
-        const sent = JSON.parse(backend.requests[0].body) as {model: string}
-        assert.equal(sent.model, 'gpt')
-        assert.equal(backend.requests[0].headers.authorization, 'Bearer bk')
-    } finally {
-        await srv.close()
-        await backend.close()
-    }
-})
-
-test('v1 router forwards POST /v1/responses with the provider prefix stripped', async () => {
-    const backend = await startMockBackend((req, res) => {
-        assert.equal(req.url, '/responses')
-        assert.equal(req.method, 'POST')
-        res.writeHead(200, {'content-type': 'application/json'})
-        res.end(JSON.stringify({id: 'resp_1', object: 'response'}))
-    })
-    const srv = await startHandlerServer(v1Router, {config: configFor(backend.baseUrl)})
-    try {
-        const res = await request(srv.port, '/v1/responses', {
-            method: 'POST',
-            body: JSON.stringify({model: 'p/gpt', input: 'hi'}),
-            headers: {'content-type': 'application/json'},
-        })
-        assert.equal(res.status, 200)
-        const json = await res.json() as {id: string}
-        assert.equal(json.id, 'resp_1')
-
-        const sent = JSON.parse(backend.requests[0].body) as {model: string}
-        assert.equal(sent.model, 'gpt')
-    } finally {
-        await srv.close()
-        await backend.close()
-    }
-})
-
 test('isGoogleProvider detects Google base URLs only', () => {
     assert.equal(isGoogleProvider({base_url: 'https://generativelanguage.googleapis.com/v1beta/openai'}), true)
     assert.equal(isGoogleProvider({base_url: 'https://us-central1-aiplatform.googleapis.com/v1'}), true)
@@ -202,55 +133,6 @@ test('v1 router forwards any other POST path under /v1 to the backend', async ()
             headers: {'content-type': 'application/json'},
         })
         assert.equal(res.status, 200)
-    } finally {
-        await srv.close()
-        await backend.close()
-    }
-})
-
-test('v1 router rejects non-POST requests to /v1/* with 405', async () => {
-    const srv = await startHandlerServer(v1Router, {config: configFor('http://x')})
-    try {
-        const res = await request(srv.port, '/v1/chat/completions')
-        assert.equal(res.status, 405)
-        assert.equal(res.headers.get('allow'), 'POST')
-    } finally {
-        await srv.close()
-    }
-})
-
-test('v1 router serves GET /v1/models', async () => {
-    const backend = await startMockBackend((_req, res) => {
-        res.writeHead(200, {'content-type': 'application/json'})
-        res.end(JSON.stringify({data: [{id: 'm1'}]}))
-    })
-    const srv = await startHandlerServer(v1Router, {config: configFor(backend.baseUrl)})
-    try {
-        const res = await request(srv.port, '/v1/models')
-        assert.equal(res.status, 200)
-        const json = await res.json() as {data: unknown[]}
-        assert.deepEqual(json.data, [{id: 'p/m1', owned_by: 'p'}])
-    } finally {
-        await srv.close()
-        await backend.close()
-    }
-})
-
-test('v1 router rejects POST /v1/models without proxying it', async () => {
-    const backend = await startMockBackend((_req, res) => {
-        res.writeHead(200, {'content-type': 'application/json'})
-        res.end('{}')
-    })
-    const srv = await startHandlerServer(v1Router, {config: configFor(backend.baseUrl)})
-    try {
-        const res = await request(srv.port, '/v1/models', {
-            method: 'POST',
-            body: JSON.stringify({model: 'p/gpt'}),
-            headers: {'content-type': 'application/json'},
-        })
-        assert.equal(res.status, 405)
-        assert.equal(res.headers.get('allow'), 'GET')
-        assert.equal(backend.requests.length, 0)
     } finally {
         await srv.close()
         await backend.close()

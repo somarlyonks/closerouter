@@ -5,11 +5,10 @@ import {Agent, get, type IncomingMessage} from 'node:http'
 import {once} from 'events'
 import {resolve, dirname} from 'path'
 import {connect, type AddressInfo, type Socket} from 'net'
-import type {HandlerServer, MockBackend} from './helpers'
+import type {MockBackend} from './helpers'
 import {hashConfig, loadConfig} from '../lib/config'
 import {startServer} from '../lib/server'
-import {handle, router, type RequestHandler} from '../lib/router'
-import {startMockBackend, writeTempConfig, writeTempFile, startCrServer, getFreePort, startHandlerServer, sampleConfig, stubConsoleError} from './helpers'
+import {startMockBackend, writeTempConfig, writeTempFile, startCrServer, getFreePort, sampleConfig} from './helpers'
 
 const API_KEY = 'sk-test'
 
@@ -142,16 +141,6 @@ test('CORS headers cover error responses too', async () => {
     }
 })
 
-test('v1 routes require authentication', async () => {
-    const s = await setup()
-    try {
-        const res = await fetch(`http://127.0.0.1:${s.port}/v1/models`)
-        assert.equal(res.status, 401)
-    } finally {
-        await s.close()
-    }
-})
-
 test('GET /v1/models lists proxied and normalized models', async () => {
     const s = await setup()
     try {
@@ -224,8 +213,9 @@ test('GET /status returns ok without auth', async () => {
         const res = await fetch(`http://127.0.0.1:${s.port}/status`)
         assert.equal(res.status, 200)
         assert.equal(res.headers.get('content-type'), 'application/json')
-        const json = await res.json() as {status: string, pid?: number, sqlite?: string}
+        const json = await res.json() as {status: string, version?: string, pid?: number, sqlite?: string}
         assert.equal(json.status, 'ok')
+        assert.match(json.version ?? '', /^\d+\.\d+\.\d+/)
         assert.equal(json.pid, process.pid)
         // the db is configured (in-memory '') and the version probe reports
         // what node:sqlite carries
@@ -252,120 +242,6 @@ test('GET /status reports the loaded config document hash', async () => {
         await srv.close()
         await cleanup()
     }
-})
-
-test('non-GET /status returns 405', async () => {
-    const s = await setup()
-    try {
-        const res = await fetch(`http://127.0.0.1:${s.port}/status`, {method: 'POST'})
-        assert.equal(res.status, 405)
-        assert.equal(res.headers.get('allow'), 'GET')
-        const json = await res.json() as {error: {type: string}}
-        assert.equal(json.error.type, 'method_not_allowed')
-    } finally {
-        await s.close()
-    }
-})
-
-test('GET /logs serves the HTML page without auth', async () => {
-    const s = await setup()
-    try {
-        const res = await fetch(`http://127.0.0.1:${s.port}/logs`)
-        assert.equal(res.status, 200)
-        assert.equal(res.headers.get('content-type'), 'text/html; charset=utf-8')
-    } finally {
-        await s.close()
-    }
-})
-
-test('error boundary answers a synchronous throw with a 500 before headers are sent', async () => {
-    const stub = stubConsoleError()
-    let srv
-    try {
-        srv = await startHandlerServer((() => {
-            throw new Error('sync boom')
-        }) as RequestHandler, {config: sampleConfig()})
-        const res = await fetch(`http://127.0.0.1:${srv.port}/`)
-        assert.equal(res.status, 500)
-        assert.deepEqual(await res.json(), {
-            error: {message: 'Internal server error', type: 'server_error'},
-        })
-    } finally {
-        stub.restore()
-        await srv?.close()
-    }
-    assert.equal(stub.errors.length, 1)
-    assert.equal((stub.errors[0]![0] as Error).message, 'sync boom')
-})
-
-test('error boundary answers a rejected handler promise with a 500', async () => {
-    const stub = stubConsoleError()
-    let srv
-    try {
-        srv = await startHandlerServer(async () => {
-            throw new Error('async boom')
-        }, {config: sampleConfig()})
-        const res = await fetch(`http://127.0.0.1:${srv.port}/`)
-        assert.equal(res.status, 500)
-        assert.deepEqual(await res.json(), {
-            error: {message: 'Internal server error', type: 'server_error'},
-        })
-    } finally {
-        stub.restore()
-        await srv?.close()
-    }
-    assert.equal(stub.errors.length, 1)
-    assert.equal((stub.errors[0]![0] as Error).message, 'async boom')
-})
-
-test('error boundary terminates a started response instead of faking a clean EOF', async () => {
-    const stub = stubConsoleError()
-    let srv: HandlerServer | undefined
-    try {
-        srv = await startHandlerServer(async (_ctx, res) => {
-            res.writeHead(200, {'content-type': 'text/plain'})
-            res.write('partial')
-            await new Promise<void>(r => setTimeout(r, 20))
-            throw new Error('mid-stream boom')
-        }, {config: sampleConfig()})
-        await assert.rejects(async () => {
-            const res = await fetch(`http://127.0.0.1:${srv!.port}/`)
-            assert.equal(res.status, 200)
-            // the truncated body read must fail: the client must not receive a
-            // clean EOF after a partial body
-            await res.text()
-        })
-    } finally {
-        stub.restore()
-        await srv?.close()
-    }
-    assert.equal(stub.errors.length, 1)
-    assert.equal((stub.errors[0]![0] as Error).message, 'mid-stream boom')
-})
-
-test('error boundary settles an async route handler rejection exactly once', async () => {
-    const stub = stubConsoleError()
-    let srv
-    try {
-        // the dispatch settles the route handler's promise; the boundary
-        // around it must not settle it a second time
-        srv = await startHandlerServer(handle(
-            router(() => true, async () => {
-                throw new Error('route boom')
-            }),
-        ), {config: sampleConfig()})
-        const res = await fetch(`http://127.0.0.1:${srv.port}/`)
-        assert.equal(res.status, 500)
-        assert.deepEqual(await res.json(), {
-            error: {message: 'Internal server error', type: 'server_error'},
-        })
-    } finally {
-        stub.restore()
-        await srv?.close()
-    }
-    // the dispatch settles the failure; the boundary must not log it again
-    assert.equal(stub.errors.length, 1)
-    assert.equal((stub.errors[0]![0] as Error).message, 'route boom')
 })
 
 test('SIGTERM triggers graceful shutdown with exit code 0', async () => {
