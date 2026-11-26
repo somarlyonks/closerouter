@@ -153,9 +153,7 @@ export function logMiddleware (ctx: RequestContext, res: ServerResponse) {
         const firstTokenAt = responseLog.firstTokenAt
         const lastTokenAt = responseLog.lastTokenAt
 
-        // Fields are listed in `UsageEntry`'s declaration order: the token counts
-        // come last so the row enumerates its keys the same way under Node and as
-        // a compiled record.
+        // Keep UsageEntry declaration order so compiled records match Node key order.
         bodyText.then(raw => safeLog('record usage', () => recordUsageEntry({
             requestId: id,
             time: startedAt,
@@ -185,15 +183,23 @@ function readClientRequestId (req: IncomingMessage): string | undefined {
     return id
 }
 
+function parseJsonDocument (text: string): Record<string, unknown> | undefined {
+    try {
+        const parsed: unknown = JSON.parse(text)
+        return parsed !== null && typeof parsed === 'object'
+            ? parsed as Record<string, unknown>
+            : undefined
+    } catch {
+        return undefined
+    }
+}
+
 export function extractTokenUsage (body: string | undefined): UsageCounts {
     const result: UsageCounts = {}
     if (!body) return result
 
-    try {
-        applyUsageObject(result, JSON.parse(body) as Record<string, unknown>)
-    } catch {
-        // Not a single JSON document - fall through to SSE line parsing below.
-    }
+    const document = parseJsonDocument(body)
+    if (document !== undefined) applyUsageObject(result, document)
 
     if (result.inputTokens === undefined || result.outputTokens === undefined) {
         for (const line of body.split('\n')) applySSEFrame(result, line)

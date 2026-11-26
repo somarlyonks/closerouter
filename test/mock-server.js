@@ -87,9 +87,9 @@ export function startMockServer (port = DEFAULT_MOCK_PORT) {
      */
     function responseDelay (body = '') {
         if (chatContent(body).trimStart().startsWith('slow')) {
-            return 3000 + Math.floor(Math.random() * 3001) // 3000–6000ms
+            return 3000 + Math.floor(Math.random() * 3001)
         }
-        return 1 + Math.floor(Math.random() * 100) // 1–100ms
+        return 1 + Math.floor(Math.random() * 100)
 
         function chatContent (body) {
             try {

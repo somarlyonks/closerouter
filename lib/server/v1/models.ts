@@ -4,10 +4,6 @@ import type {UpstreamTracker} from '../helper'
 import type {ProviderConfig} from '../../config'
 import {proxyGetRequest} from '../../proxy'
 
-/** How long a single provider may take to list its models before /v1/models
- *  gives up and serves that provider's configured models instead. Deliberately
- *  far below the 180s generation idle timeout: /v1/models is a quick metadata
- *  call clients block on (e.g. pi model discovery at startup). */
 export const MODEL_LIST_TIMEOUT_MS = 5000
 
 export function normalizeModel (provider: string, model: unknown): unknown {

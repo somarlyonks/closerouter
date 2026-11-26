@@ -46,8 +46,8 @@ function sqlTests (): void {
         assert.equal(rows.length, 3)
         assert.equal(rows[0]!.v as string, 'a"b\nc🐱')
         assert.ok(rows[0]!.n === null)
-        assert.equal(rows[1]!.n as number, 1) // true binds as 1
-        assert.equal(rows[2]!.n as number, 0) // false binds as 0
+        assert.equal(rows[1]!.n as number, 1)
+        assert.equal(rows[2]!.n as number, 0)
     })
 
     test('blob params round-trip as bytes', () => {
@@ -203,7 +203,6 @@ function sqlTests (): void {
         assert.equal(body?.responseBody as string, '{"choices": []}')
         assert.ok(loadUsageBody(entries[1]!.id as number)?.requestBody === undefined)
         assert.ok(loadUsageBody(-1) === undefined)
-        // idempotent schema
         initUsage()
         assert.equal(all('SELECT COUNT(*) AS n FROM usage')[0]!.n as number, 2)
     })
@@ -317,12 +316,11 @@ function sqlTests (): void {
         // rows are kept - only successful (200) expired bodies are dropped
         assert.deepEqual(after.map(r => r.request_id as string), ['old', 'old-err', 'mid', 'fresh'])
         assert.ok(after[0]!.request_body === null && after[0]!.response_body === null)
-        assert.equal(after[1]!.request_body as string, '{"req":"old-err"}') // 500 bodies kept
+        assert.equal(after[1]!.request_body as string, '{"req":"old-err"}')
         assert.equal(after[1]!.response_body as string, '{"res":"old-err"}')
         assert.equal(after[2]!.request_body as string, '{"req":"mid"}')
         assert.equal(after[3]!.request_body as string, '{"req":"fresh"}')
 
-        // idempotent - re-running clears nothing new
         const changesBefore = get('SELECT total_changes() AS n')?.n as number
         expireUsageBodies(60)
         assert.equal(get('SELECT total_changes() AS n')?.n as number, changesBefore)
@@ -332,7 +330,7 @@ function sqlTests (): void {
         expireUsageBodies(30)
         const stricter = all('SELECT request_id, request_body FROM usage ORDER BY id')
         assert.ok(stricter[2]!.request_body === null)
-        assert.equal(stricter[1]!.request_body as string, '{"req":"old-err"}') // 500 still kept
+        assert.equal(stricter[1]!.request_body as string, '{"req":"old-err"}')
         assert.equal(stricter[3]!.request_body as string, '{"req":"fresh"}')
     })
 
@@ -345,7 +343,7 @@ function sqlTests (): void {
         recordUsage({requestId: 'new', time: now, method: 'POST', path: '/v1/chat/completions', status: 200, requestBody: 'new-body', responseBody: 'new-res'})
         expireUsageBodies(90)
         const rows = all('SELECT request_id FROM usage ORDER BY id')
-        assert.equal(rows.length, 2) // both rows survive
+        assert.equal(rows.length, 2)
         assert.equal(loadUsage().entries.length, 2)
         // the expired row's bodies are gone; the fresh row's are still fetchable
         const ids = loadUsage().entries
@@ -370,16 +368,16 @@ function sqlTests (): void {
         // the first run is immediate - the expired successful body is cleared before any tick
         const immediately = all('SELECT request_id, request_body FROM usage ORDER BY id')
         assert.ok(immediately[0]!.request_body === null)
-        assert.equal(immediately[1]!.request_body as string, 'err-body') // 500 kept
+        assert.equal(immediately[1]!.request_body as string, 'err-body')
         assert.equal(immediately[2]!.request_body as string, 'small')
-        await new Promise(r => setTimeout(r, 80)) // several ticks
+        await new Promise(r => setTimeout(r, 80))
         sweep.stop()
 
         const rows = all('SELECT request_id, request_body FROM usage ORDER BY id')
         assert.equal(rows.length, 3)
-        assert.ok(rows[0]!.request_body === null) // expired 200 body cleared by the sweep
-        assert.equal(rows[1]!.request_body as string, 'err-body') // 500 untouched
-        assert.equal(rows[2]!.request_body as string, 'small') // fresh body untouched
+        assert.ok(rows[0]!.request_body === null)
+        assert.equal(rows[1]!.request_body as string, 'err-body')
+        assert.equal(rows[2]!.request_body as string, 'small')
 
         // stopping the sweep leaves newer expired rows alone until the next sweep
         const later = Date.now()
@@ -396,11 +394,9 @@ function sqlTests (): void {
         const now = Date.now()
         recordUsage({requestId: 'old', time: now - 200 * DAY, method: 'POST', path: '/v1/chat/completions', status: 200, requestBody: 'big', responseBody: 'big'})
 
-        // a direct call with 0 clears nothing
         expireUsageBodies(0)
         assert.equal(all('SELECT request_body FROM usage')[0]!.request_body as string, 'big')
 
-        // a 0-days sweep arms no timer and clears nothing either
         const sweep = startRetentionSweep(0, 20)
         await new Promise(r => setTimeout(r, 60))
         sweep.stop()
@@ -616,16 +612,15 @@ function sqlTests (): void {
         assert.equal(stats.count, 3)
         assert.equal(stats.inTokens, 90)
         assert.equal(stats.outTokens, 120)
-        assert.equal(stats.cachedTokens, 9) // 1 + 3 + 5
+        assert.equal(stats.cachedTokens, 9)
         assert.equal(stats.errorCount, 1)
         assert.equal(stats.avgDurationMs, 100)
-        assert.equal(stats.series.length, 3) // one row per day-bucket
+        assert.equal(stats.series.length, 3)
         assert.equal(stats.byProvider.length, 2)
         assert.equal(stats.byModel.length, 2)
-        assert.equal(stats.byProvider[0]!.key, 'p1') // sorted by count desc
+        assert.equal(stats.byProvider[0]!.key, 'p1')
         assert.equal(stats.byProvider[0]!.count, 2)
 
-        // per-bucket per-model series: m1 spans 2 buckets, m2 1 -> 3 points
         assert.equal(stats.seriesByModel.length, 3)
         const sbm = (bucket: number, model: string) =>
             stats.seriesByModel.find(p => p.bucket === Math.floor(bucket / DAY) * DAY && p.model === model)
@@ -637,7 +632,7 @@ function sqlTests (): void {
         assert.ok(sbm(base + DAY, 'm2') === undefined)
         const hourly = loadUsageStats({from: base, to: base + 2 * DAY})
         assert.equal(hourly.series.length, 3)
-        assert.equal(hourly.seriesByModel.length, 3) // same buckets, model split preserved
+        assert.equal(hourly.seriesByModel.length, 3)
 
         const p1 = loadUsageStats({provider: 'p1'})
         assert.equal(p1.count, 2)
@@ -650,7 +645,7 @@ function sqlTests (): void {
         assert.equal(from.count, 1)
 
         const to = loadUsageStats({to: base + DAY})
-        assert.equal(to.count, 2) // inclusive: s1 and s2
+        assert.equal(to.count, 2)
 
         const range = loadUsageStats({from: base + DAY, to: base + DAY})
         assert.equal(range.count, 1)
@@ -689,25 +684,21 @@ function sqlTests (): void {
         // bucket = first member of the group
         assert.equal(stats.series[0]!.bucket, Math.floor(base / DAY) * DAY)
         assert.equal(stats.series[1]!.bucket, Math.floor((base + 3 * DAY) / DAY) * DAY)
-        // all rows preserved through the merge
         assert.equal(stats.series.reduce((n, b) => n + b.count, 0), 120)
         assert.equal(stats.series.reduce((n, b) => n + b.inTokens, 0), 1200)
         assert.equal(stats.series.reduce((n, b) => n + b.outTokens, 0), 2400)
-        // seriesByModel follows the same grouping: 40 groups x 2 models
         assert.equal(stats.seriesByModel.length, 80)
         const pt = (bucket: number, model: string) =>
             stats.seriesByModel.find(p => p.bucket === bucket && p.model === model)
         const g0mA = pt(stats.series[0]!.bucket, 'mA')
         assert.ok(g0mA)
-        assert.equal(g0mA!.count, 2) // days 0 and 2 of the group
+        assert.equal(g0mA!.count, 2)
         assert.equal(g0mA!.inTokens, 20)
         const g0mB = pt(stats.series[0]!.bucket, 'mB')
         assert.ok(g0mB)
-        assert.equal(g0mB!.count, 1) // day 1
+        assert.equal(g0mB!.count, 1)
         assert.equal(g0mB!.inTokens, 10)
-        // totals survive per-model too
         assert.equal(stats.seriesByModel.reduce((n, p) => n + p.count, 0), 120)
-        // short spans are never merged
         const small = loadUsageStats({from: base - DAY, to: base + 2 * DAY})
         assert.equal(small.series.length, 3)
     })
@@ -730,11 +721,11 @@ function sqlTests (): void {
         row('null', base + 3 * DAY, 'p1', 'm1', undefined, 10, 20)
 
         const stats = loadUsageStats({from: base - DAY, to: base + 4 * DAY})
-        assert.equal(stats.count, 3) // 200, 500, null — 404 & 401 excluded
+        assert.equal(stats.count, 3)
         assert.equal(stats.inTokens, 30)
-        assert.equal(stats.errorCount, 1) // only the 500; 4xx doesn't pollute errors
-        assert.equal(stats.series.length, 3) // 4xx buckets dropped
-        assert.equal(stats.byModel.length, 1) // 4xx m2 excluded -> only m1
+        assert.equal(stats.errorCount, 1)
+        assert.equal(stats.series.length, 3)
+        assert.equal(stats.byModel.length, 1)
         assert.equal(stats.seriesByModel.length, 3)
         // m2 only ever appeared on 4xx rows, so it is not a filter option
         assert.deepEqual(stats.providerModels.map(p => `${p.provider}/${p.model}`), ['p1/m1'])
@@ -742,9 +733,7 @@ function sqlTests (): void {
 
     const DAY_MS = 86_400_000
 
-    // Oracle mirroring the JS bucketing this suite predates: the local-midnight
-    // epoch of the calendar day containing ms (DST-aware per-instant offset;
-    // rows seeded away from DST transition instants keep it exact).
+    // Oracle for the SQL bucketing.
     const localMidnight = (ms: number): number => {
         const offset = new Date(ms).getTimezoneOffset() * 60_000
         return Math.floor((ms - offset) / DAY_MS) * DAY_MS + offset
@@ -780,10 +769,10 @@ function sqlTests (): void {
         assert.equal(heatmap[0]!.outTokens, 2)
         assert.equal(heatmap[0]!.cachedTokens, 0)
         assert.equal(heatmap[1]!.bucket, today)
-        assert.equal(heatmap[1]!.count, 3) // the 404 row is excluded
-        assert.equal(heatmap[1]!.inTokens, 45) // 10 + 30 + 5
-        assert.equal(heatmap[1]!.outTokens, 66) // 20 + 40 + 6
-        assert.equal(heatmap[1]!.cachedTokens, 4) // 1 + 3
+        assert.equal(heatmap[1]!.count, 3)
+        assert.equal(heatmap[1]!.inTokens, 45)
+        assert.equal(heatmap[1]!.outTokens, 66)
+        assert.equal(heatmap[1]!.cachedTokens, 4)
     })
 
     test('loadUsageHeatmap honors from/to, provider and model filters', () => {
@@ -795,7 +784,6 @@ function sqlTests (): void {
         seedHeatRow('t2', today + 12 * 3_600_000, 'p2', 'm2', 200, 30, 40)
         seedHeatRow('n1', today + DAY_MS + 3_600_000, 'p1', 'm2', 200, 50, 60)
 
-        // inclusive range keeps only today
         const range = loadUsageHeatmap({from: today, to: today + DAY_MS - 1})
         assert.deepEqual(range.map(b => b.bucket), [today])
         assert.equal(range[0]!.count, 2)

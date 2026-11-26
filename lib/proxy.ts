@@ -7,20 +7,11 @@ import {errorBody, readRequestBody, respondError, type RequestContext} from './r
 import {resolveTarget, type UpstreamTracker} from './server/helper'
 import type {ProviderConfig} from './config'
 
-// Headers that are hop-by-hop (RFC 7230 §6.1) or owned by the proxy itself are
-// never relayed in either direction. Content-Length and Authorization are
-// replaced, Host is derived by Node from the target URL, and Transfer-Encoding
-// is re-negotiated by Node's client/server stacks.
 const HOP_BY_HOP = [
     'connection', 'keep-alive', 'proxy-authenticate', 'proxy-authorization',
     'proxy-connection', 'te', 'trailer', 'transfer-encoding', 'upgrade',
 ]
 
-// Client → provider: only headers that carry client intent are relayed. An
-// allowlist keeps inbound proxy metadata (Tailscale Serve, X-Forwarded-*,
-// cookies) off the third-party connection and leaves every header the proxy
-// owns (Content-Type, Content-Length, Authorization, Accept-Encoding, Host) to
-// be set or omitted explicitly.
 const REQUEST_ALLOW = new Set([
     'accept',
     'user-agent',
@@ -29,12 +20,9 @@ const REQUEST_ALLOW = new Set([
     'x-client-request-id',
 ])
 
-// Provider → client: everything else on the response is relayed verbatim.
-// The proxy's own CORS headers are applied centrally (server/helper.ts), so
-// provider-sent CORS is stripped to avoid duplicate, conflicting values.
 const RESPONSE_STRIP = new Set([
     ...HOP_BY_HOP,
-    'set-cookie', // don't let providers plant cookies on the caller
+    'set-cookie',
     'access-control-allow-origin',
     'access-control-allow-credentials',
     'access-control-expose-headers',
@@ -240,11 +228,6 @@ function handleBackendError (err: Error, client: ClientState, responseLog: Respo
 
 const STALE_SOCKET_CODES = new Set(['ECONNRESET', 'EPIPE'])
 
-/** A pooled keep-alive socket that the peer had already closed surfaces as
- *  ECONNRESET (on read/EOF) or EPIPE (on writing a large body) before any
- *  response byte arrives. Replaying once on a fresh socket recovers from the
- *  stale connection; a failure after response headers arrive, or on a fresh
- *  socket, is never replayed. */
 export function isStalePooledSocketFailure (err: Error, req: ClientRequest, receivedResponse: boolean): boolean {
     if (receivedResponse) return false
     if (!req.reusedSocket) return false

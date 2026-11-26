@@ -1,19 +1,10 @@
 import type {ServerResponse} from 'http'
 
-/** In-flight requests the process owns but no client connection waits on:
- *  provider calls, and the usage rows posted to a remote db. Tracked so
- *  shutdown can drain them - a row already on the wire must reach the owner
- *  before the process exits - and abort the stragglers past the drain period.
- *  Rows still waiting in the usage upload queue are deliberately not tracked:
- *  shutdown drops them rather than flushing. A Set of abort callbacks backs
- *  the tracker: identity entries give O(1) delete-by-reference. */
 export interface UpstreamTracker {
     /** Track one in-flight request; the returned callback settles it and must
      *  be called exactly once, whatever end it reaches. */
     track: (abort: () => void) => () => void
-    /** Abort every still-tracked request and clear the registry. */
     abortAll: () => void
-    /** Number of in-flight (tracked, unsettled) requests. */
     size: () => number
     /** Run `runWhenIdle` once nothing is tracked any more - immediately when
      *  the registry is already empty. */
@@ -60,8 +51,6 @@ export function createUpstreamTracker (): UpstreamTracker {
     }
 }
 
-/** Cached aggregated model list, held per running server (not process-global)
- *  so /v1/models can serve instantly and refresh in the background. */
 export interface ModelsCache {
     /** The last fetched model list, or undefined before the first fetch. */
     get: () => unknown[] | undefined
@@ -74,8 +63,6 @@ export interface ModelsCache {
     invalidate: () => void
 }
 
-/** How long a cached model list stays fresh; past this it is served
- *  stale-while-revalidate (the caller serves it and refreshes in the background). */
 export const MODEL_LIST_CACHE_TTL_MS = 600_000
 
 export function createModelsCache (ttlMs: number = MODEL_LIST_CACHE_TTL_MS): ModelsCache {
@@ -116,10 +103,6 @@ export function createModelsCache (ttlMs: number = MODEL_LIST_CACHE_TTL_MS): Mod
     }
 }
 
-/** Baseline CORS headers for every response, applied once before dispatch so
- *  no route handler repeats them and error responses (401/404/405/500) stay
- *  readable from a browser. The proxy strips the provider's own CORS headers,
- *  so these are the single source of CORS truth in either direction. */
 export function applyCors (res: ServerResponse): void {
     res.setHeader('access-control-allow-origin', '*')
     res.setHeader('access-control-expose-headers', '*')

@@ -262,7 +262,6 @@ test('PUT /config keeps stored provider secrets when the api_key is omitted or b
         // baseline: the stored secret reaches the upstream before any PUT
         assert.equal(await usedKey(), 'Bearer sk-stored-secret')
 
-        // omitted api_key keeps the stored secret
         const omitted = await put({p: {base_url: backend.baseUrl, models: []}})
         assert.equal(omitted.status, 200)
         const text = await omitted.text()
@@ -271,12 +270,10 @@ test('PUT /config keeps stored provider secrets when the api_key is omitted or b
         assert.ok(!('api_key' in json.providers.p), 'PUT response omits api_key')
         assert.equal(await usedKey(), 'Bearer sk-stored-secret')
 
-        // an explicitly blank api_key also keeps it
         const blanked = await put({p: {base_url: backend.baseUrl, api_key: '', models: []}})
         assert.equal(blanked.status, 200)
         assert.equal(await usedKey(), 'Bearer sk-stored-secret')
 
-        // a typed api_key replaces it
         const rotated = await put({p: {base_url: backend.baseUrl, api_key: 'sk-rotated', models: []}})
         assert.equal(rotated.status, 200)
         assert.equal(await usedKey(), 'Bearer sk-rotated')
@@ -418,7 +415,7 @@ test('PUT /config leaves the running db unchanged and warns that a restart is ne
                 body: JSON.stringify({
                     port: s.port,
                     key: API_KEY,
-                    db: false, // disable persistence
+                    db: false,
                     providers: {p: {base_url: 'http://127.0.0.1:1', api_key: 'bk', models: []}},
                 }),
             })
