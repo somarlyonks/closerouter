@@ -3,7 +3,7 @@ import {createServer as createNetServer, type AddressInfo} from 'net'
 import {mkdtemp, writeFile, rm} from 'fs/promises'
 import {tmpdir} from 'os'
 import {join} from 'path'
-import type {RuntimeConfig} from '../lib/config'
+import type {ProviderConfig, RuntimeConfig} from '../lib/config'
 import {handle, type RequestContext, type RequestHandler, type Route} from '../lib/router'
 import {startServer} from '../lib/server'
 
@@ -177,6 +177,12 @@ export async function startCrServer (config: RuntimeConfig): Promise<{port: numb
     return {port, close: () => new Promise<void>(r => server.close(() => r()))}
 }
 
+/** Created at the config's own types so a caller never receives a converted
+ *  copy of the fixture (scriptc would re-create it in another layout). */
+const DEFAULT_PROVIDERS: Record<string, ProviderConfig> = {
+    p: {base_url: 'http://127.0.0.1:1', api_key: 'p-key', models: [{id: 'm'}]},
+}
+
 export function sampleConfig (over: Partial<RuntimeConfig> = {}): RuntimeConfig {
     return {
         dbPath: over.dbPath ?? '',
@@ -184,9 +190,7 @@ export function sampleConfig (over: Partial<RuntimeConfig> = {}): RuntimeConfig 
         alias: over.alias ?? {},
         port: over.port ?? 6712,
         key: over.key ?? 'sk-test',
-        providers: over.providers ?? {
-            p: {base_url: 'http://127.0.0.1:1', api_key: 'p-key', models: [{id: 'm'}]},
-        },
+        providers: over.providers ?? DEFAULT_PROVIDERS,
     }
 }
 
