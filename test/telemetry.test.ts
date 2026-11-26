@@ -12,10 +12,8 @@
 // the real v1 router. After the response closes, the row is read back via
 // loadUsage/loadUsageBody and compared field-by-field against that log.
 //
-// These need the native SQLite symbols, so they only run when this file is
-// compiled by scriptc with --ffi, e.g.
-//   npx scriptc build test/telemetry.test.ts --ffi native/ffi.json -o dist/telemetry-test
-// Under plain `npm test` (node, no sqlite) they are skipped with a placeholder.
+// These need a working node:sqlite, so they are skipped (with a placeholder)
+// where the runtime has none.
 
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
@@ -427,7 +425,7 @@ function telemetryTests (): void {
 if (available) {
     telemetryTests()
 } else {
-    test('telemetry parity suite requires an FFI build (scriptc build test/telemetry.test.ts --ffi native/ffi.json)', () => {
+    test('telemetry parity suite requires a build with node:sqlite', () => {
         // Placeholder so `npm test` reports a visible skip instead of nothing.
     })
 }

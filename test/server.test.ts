@@ -227,9 +227,9 @@ test('GET /status returns ok without auth', async () => {
         const json = await res.json() as {status: string, pid?: number, sqlite?: string}
         assert.equal(json.status, 'ok')
         assert.equal(json.pid, process.pid)
-        // the db is configured (in-memory '') but plain node has no SQLite
-        // symbols, so the version probe fails silently and nothing is reported
-        assert.equal(json.sqlite, undefined)
+        // the db is configured (in-memory '') and the version probe reports
+        // what node:sqlite carries
+        assert.match(json.sqlite ?? '', /^\d+\.\d+/)
     } finally {
         await s.close()
     }

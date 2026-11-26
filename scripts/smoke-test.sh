@@ -1,8 +1,7 @@
 #!/usr/bin/env bash
 # Smoke test a built closerouter binary: start the server on a throwaway sqlite
-# db and drive the HTTP surface. The FFI symbols only bind in a built
-# executable, so this is the only check that proves sqlite works on the
-# platform the binary was built for.
+# db and drive the HTTP surface. storage only comes alive with a configured db,
+# so this is the only check that proves sqlite works in the built executable.
 #
 #   bash scripts/smoke-test.sh [path-to-binary]   (default: dist/closerouter)
 #   SMOKE_PORT=6801 bash scripts/smoke-test.sh    (default port: 6799)
@@ -80,7 +79,7 @@ done
 
 status="$(api GET /status)" || fail 'GET /status did not answer'
 [[ "$status" == *'"status":"ok"'* ]] || fail "GET /status: $status"
-[[ "$status" == *'"sqlite":"'* ]] || fail "sqlite is not bound: $status"
+[[ "$status" == *'"sqlite":"'* ]] || fail "sqlite is unavailable: $status"
 
 api GET /v1/models >/dev/null || fail 'GET /v1/models did not answer'
 

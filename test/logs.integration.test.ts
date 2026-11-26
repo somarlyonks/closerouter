@@ -2,10 +2,8 @@
 // mock backend, then verify the completed request landed in the usage DB and is
 // served by the authenticated GET /logs history + /logs/<id> detail endpoints.
 //
-// These need the native SQLite symbols, so they only run when this file is
-// compiled by scriptc with --ffi, e.g.
-//   npx scriptc build test/logs.integration.test.ts --ffi native/ffi.json -o dist/logs-test
-// Under plain `npm test` (node, no sqlite) they are skipped with a placeholder.
+// These need a working node:sqlite, so they are skipped (with a placeholder)
+// where the runtime has none.
 
 import {test} from 'node:test'
 import assert from 'node:assert/strict'
@@ -339,7 +337,7 @@ function integrationTests (): void {
 if (available) {
     integrationTests()
 } else {
-    test('logs integration suite requires an FFI build (scriptc build test/logs.integration.test.ts --ffi native/ffi.json)', () => {
+    test('logs integration suite requires a build with node:sqlite', () => {
         // Placeholder so `npm test` reports a visible skip instead of nothing.
     })
 }

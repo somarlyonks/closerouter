@@ -5,7 +5,6 @@ import {join} from 'node:path'
 import {createServer} from 'http'
 import {
     sqliteAvailable, openDatabase, closeDatabase, run, all, get, withTransaction,
-    messageCollector, encodeParams, decodeValue,
 } from '../lib/db'
 import {initUsage, closeUsageLog, recordUsage, applyAlias, applyModelAliases, loadUsage, loadUsageBody, loadUsageStats, loadUsageHeatmap, expireUsageBodies, startRetentionSweep, SCHEMA_VERSION} from '../lib/server/logs/db'
 import {recordUsageEntry} from '../lib/server/logs/helper'
@@ -18,94 +17,10 @@ function statusConfig (dbPath: string | undefined): RuntimeConfig {
     return {port: 0, key: 'k', dbPath, retentionDays: 7, alias: {}, providers: {}}
 }
 
-// The SQL tests need the native SQLite symbols, which only exist when this
-// file is compiled by scriptc with --ffi, e.g.
-//   npx scriptc build test/db.test.ts --ffi native/ffi.json -o dist/db-test
-// Under plain `npm test` they are not registered at all (scriptc only lowers
-// literal skip values, so availability gating happens via registration).
+// The SQL tests need a working node:sqlite, which every supported build and
+// Node 24 runtime provides - the probe keeps them out of the way where it is
+// missing.
 const available = sqliteAvailable()
-
-/** Build the shim's wire framing for one message, mirroring deliver() in shim.c. */
-function frame (text: string, isColumns: boolean): number[] {
-    const bytes = Buffer.from(text, 'utf8')
-    const words: number[] = [((isColumns ? 0x80000000 : 0) | bytes.length) >>> 0]
-    for (let i = 0; i + 4 <= bytes.length; i += 4) words.push(bytes.readUInt32BE(i))
-    const rest = bytes.length % 4
-    if (rest) {
-        const last = Buffer.alloc(4)
-        bytes.copy(last, 0, bytes.length - rest)
-        words.push(last.readUInt32BE(0))
-    }
-    return words
-}
-
-function collect (words: number[]): Array<{isColumns: boolean, data: Buffer}> {
-    const messages: Array<{isColumns: boolean, data: Buffer}> = []
-    const push = messageCollector((isColumns, data) => messages.push({isColumns, data}))
-    for (const word of words) push(word)
-    return messages
-}
-
-test('messageCollector reassembles a columns header', () => {
-    const messages = collect(frame('{"columns":["a","b"]}', true))
-    assert.equal(messages.length, 1)
-    assert.equal(messages[0]!.isColumns, true)
-    assert.equal(messages[0]!.data.toString('utf8'), '{"columns":["a","b"]}')
-})
-
-test('messageCollector reassembles a row without the columns flag', () => {
-    const messages = collect(frame('[1,"x",null]', false))
-    assert.equal(messages.length, 1)
-    assert.equal(messages[0]!.isColumns, false)
-    assert.equal(messages[0]!.data.toString('utf8'), '[1,"x",null]')
-})
-
-test('messageCollector completes a zero-length message immediately', () => {
-    const messages = collect([0])
-    assert.equal(messages.length, 1)
-    assert.equal(messages[0]!.isColumns, false)
-    assert.equal(messages[0]!.data.length, 0)
-})
-
-test('messageCollector strips zero padding from the last word', () => {
-    const messages = collect(frame('abcdefg', false)) // 7 bytes -> 2 padded words
-    assert.equal(messages.length, 1)
-    assert.equal(messages[0]!.data.length, 7)
-    assert.equal(messages[0]!.data.toString('utf8'), 'abcdefg')
-})
-
-test('messageCollector sequences multiple messages back to back', () => {
-    const messages = collect([
-        ...frame('{"columns":["x"]}', true),
-        ...frame('[1]', false),
-        ...frame('[2]', false),
-    ])
-    assert.equal(messages.length, 3)
-    assert.deepEqual(messages.map(m => m.isColumns), [true, false, false])
-    assert.deepEqual(messages.map(m => m.data.toString('utf8')), ['{"columns":["x"]}', '[1]', '[2]'])
-})
-
-test('messageCollector grows past the initial 64-byte buffer', () => {
-    const text = 'x'.repeat(300)
-    const messages = collect(frame(text, false))
-    assert.equal(messages.length, 1)
-    assert.equal(messages[0]!.data.length, 300)
-    assert.equal(messages[0]!.data.toString('utf8'), text)
-})
-
-test('encodeParams maps every param kind onto the shim wire format', () => {
-    assert.equal(
-        encodeParams(['te"xt', 1.5, 3, true, false, null, new Uint8Array([0xde, 0xad])]),
-        '["te\\"xt",1.5,3,true,false,null,{"$hex":"dead"}]',
-    )
-})
-
-test('decodeValue turns {$hex} into bytes and passes scalars through', () => {
-    assert.equal(Buffer.from(decodeValue({$hex: 'deadbeaf'}) as Uint8Array).toString('hex'), 'deadbeaf')
-    assert.equal(decodeValue('x') as string, 'x')
-    assert.equal(decodeValue(1) as number, 1)
-    assert.ok(decodeValue(null) === null)
-})
 
 function sqlTests (): void {
     test('open, insert, and select round-trip', () => {
@@ -174,6 +89,33 @@ function sqlTests (): void {
         assert.equal(deleted.changes, 2)
     })
 
+    test('a batch cannot be parameterized', () => {
+        openDatabase(':memory:')
+        run('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
+        assert.throws(
+            () => run('INSERT INTO t (v) VALUES (?); INSERT INTO t (v) VALUES (?)', ['a', 'b']),
+            /one statement, not a batch/,
+        )
+        assert.equal(all('SELECT COUNT(*) AS n FROM t')[0]!.n as number, 0)
+        // a terminator, trailing comments, and a semicolon inside a literal are not a batch
+        run('INSERT INTO t (v) VALUES (?);', ['a'])
+        run('INSERT INTO t (v) VALUES (?); -- trailing comment', ['b'])
+        run('INSERT INTO t (v) VALUES (?); /* block comment */', ['c'])
+        run('INSERT INTO t (v) VALUES (?)', ['d;e'])
+        run('INSERT INTO t (v) VALUES (?)', ['f -- g'])
+        assert.equal(all('SELECT COUNT(*) AS n FROM t')[0]!.n as number, 5)
+    })
+
+    test('rows are plain objects and bound numbers keep integer division', () => {
+        openDatabase(':memory:')
+        run('CREATE TABLE t (id INTEGER PRIMARY KEY, time INTEGER)')
+        run('INSERT INTO t (time) VALUES (?)', [1782705600005])
+        const rows = all('SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket FROM t', [86_400_000, 86_400_000])
+        assert.equal(rows.length, 1)
+        assert.equal(rows[0]?.bucket as number, 1782691200000)
+        assert.equal(Object.getPrototypeOf(rows[0]), Object.prototype)
+    })
+
     test('withTransaction commits a successful action', () => {
         openDatabase(':memory:')
         run('CREATE TABLE t (id INTEGER PRIMARY KEY)')
@@ -192,6 +134,11 @@ function sqlTests (): void {
             throw new Error('stop transaction')
         }), /stop transaction/)
         assert.equal(all('SELECT COUNT(*) AS n FROM t')[0]!.n as number, 0)
+    })
+
+    test('openDatabase configures a busy timeout', () => {
+        openDatabase(':memory:')
+        assert.equal(get('PRAGMA busy_timeout')?.timeout as number, 5000)
     })
 
     test('a file-backed database persists across close and reopen', () => {
@@ -873,7 +820,7 @@ function sqlTests (): void {
 if (available) {
     sqlTests()
 } else {
-    test('SQL suite requires an FFI build (scriptc build test/db.test.ts --ffi native/ffi.json)', () => {
+    test('SQL suite requires a build with node:sqlite', () => {
         assert.ok(true)
     })
 }
