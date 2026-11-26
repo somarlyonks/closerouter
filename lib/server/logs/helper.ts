@@ -61,7 +61,6 @@ export function applyUsageObject (usage: UsageCounts, obj: Record<string, unknow
     if (response && typeof response === 'object') applyUsageObject(usage, response as Record<string, unknown>)
 
     function readUsageObject (usage: UsageCounts, u: Record<string, unknown>): void {
-        // Chat Completions (non-stream + stream usage frame)
         if (typeof u.prompt_tokens === 'number') usage.inputTokens = u.prompt_tokens
         if (typeof u.completion_tokens === 'number') usage.outputTokens = u.completion_tokens
         const promptDetails = u.prompt_tokens_details as Record<string, unknown> | undefined
@@ -103,17 +102,8 @@ export function feedStreamUsage (state: {carry: string}, usage: UsageCounts, chu
 
 export const USAGE_REQUEST_TIMEOUT_MS = 30_000
 
-// A slow owner drops rows; it never grows the process or stalls a request.
-// Queued rows stay outside UpstreamTracker on purpose: shutdown drops whatever
-// is still queued instead of flushing it, because a lost usage row costs less
-// than a delayed exit. Do not add a shutdown flush, a retry, or an outbox.
 export const USAGE_QUEUE_LIMIT = 32
 const MAX_CONCURRENT_UPLOADS = 4
-// Retained bodies are what a stalled owner costs in memory, not the row count:
-// the queued rows keep their prompt and response text only while their total
-// stays inside this budget, so with MAX_BODY an owner outage costs a few
-// megabytes instead of a few megabytes per queued row. It is a character count
-// because that is what MAX_BODY truncates and what a retained string occupies.
 export const USAGE_QUEUED_BODY_CHARS = 4 * 1024 * 1024
 
 interface PendingUpload {
@@ -129,11 +119,6 @@ let uploadsClosed = false
 let droppedRows = 0
 let shedBodies = 0
 
-/** Shutdown drops every row still queued and closes the queue, so a response
- *  that closes after the signal cannot start a post either. Rows already on
- *  the wire belong to UpstreamTracker, which drains or aborts them. Must run
- *  before abortAll: a queued row posted after the tracker was aborted would be
- *  on the wire untracked, and the exit would not wait for it. */
 export function dropPendingUploads (): void {
     uploadsClosed = true
     if (pendingUploads.length === 0) return
@@ -142,12 +127,6 @@ export function dropPendingUploads (): void {
     console.error(`shutdown: dropped ${dropped} queued usage row(s)`)
 }
 
-/** Owned db: insert in-process. Remote db: queue the row and upload it off the
- *  response path, dropping it rather than ever waiting for the owner. A queued
- *  row that never gets posted - queue full, owner down, process exiting - is
- *  dropped on purpose, so no caller waits on delivery. The row belongs to the
- *  recorder from here on, so it is aliased in place: rebuilding it would also
- *  re-order its keys under another layout. */
 export function recordUsageEntry (entry: UsageEntry, config: RuntimeConfig, upstream?: UpstreamTracker): void {
     if (config.dbPath === undefined) return
     // Mutate in place rather than spreading to preserve compiled record key order.
@@ -195,12 +174,6 @@ function queuedBodyChars (queue: PendingUpload[]): number {
     return total
 }
 
-/** Shed the newest queued rows' bodies until their total fits the budget,
- *  keeping the oldest rows' logs whole: the oldest are next onto the wire and
- *  stop costing memory anyway, so shedding them would only riddle the rows that
- *  do get stored. Shedding on retained size rather than row count keeps a burst
- *  of completions whole when its bodies are small. A whole row's bodies go,
- *  never half a log. */
 function shedQueuedBodies (queue: PendingUpload[], budgetChars: number): number {
     let retained = queuedBodyChars(queue)
     let shed = 0
@@ -259,10 +232,6 @@ function postUsageEntry ({row, remote: {url, key}, upstream}: PendingUpload, onS
             port: target.port,
             path: target.path,
             method: 'POST',
-            // A fresh connection per row, deliberately not the shared keep-alive
-            // pool: a pooled socket the owner has already closed fails on the
-            // write with ECONNRESET, and this path never replays a row, so the
-            // log line would be lost for a handshake's worth of saving.
             agent: false,
             headers: {
                 'accept': 'application/json',

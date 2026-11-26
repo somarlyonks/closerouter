@@ -47,7 +47,6 @@ function toast ({
     if (timeout) setTimeout(() => $dialog.close(), timeout)
     return () => setTimeout(() => $dialog.close(), 1)
 
-    // factory
     function attachHeader () {
         const $header = document.createElement('div')
         $header.className = 'header'

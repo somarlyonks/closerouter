@@ -367,6 +367,9 @@ test('extractTokenUsage reads responses API usage from SSE frames', () => {
 test('extractTokenUsage returns empty for bodies without usage', () => {
     assert.deepEqual(extractTokenUsage(undefined), {})
     assert.deepEqual(extractTokenUsage(''), {})
+    assert.deepEqual(extractTokenUsage('null'), {})
+    assert.deepEqual(extractTokenUsage('42'), {})
+    assert.deepEqual(extractTokenUsage('"ok"'), {})
     assert.deepEqual(extractTokenUsage(JSON.stringify({foo: 'bar'})), {})
     assert.deepEqual(extractTokenUsage('data: {"delta":"hi"}\n\ndata: [DONE]\n\n'), {})
 })

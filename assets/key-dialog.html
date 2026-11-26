@@ -38,9 +38,7 @@
         validateKey(key).then((isValid) => {
             if (isValid) keyDialog.close()
             else throw new Error('Invalid key')
-        }).catch(() => {
-            //
-        })
+        }).catch(() => {})
 
     })
 

@@ -1,7 +1,3 @@
-// Usage persistence on top of lib/db: one row per routed model request,
-// recorded when the client response closes. Recording never throws into the
-// server - a broken storage backend logs and drops the row.
-
 import {sqliteAvailable, all, get, run, withTransaction, type SqlParam, type SqlRow, type SqlValue} from '../../db'
 import type {ModelAlias} from '../../config'
 import type {UsageCounts} from './helper'
@@ -27,8 +23,6 @@ let initialized = false
 export const SCHEMA_VERSION = 2
 
 const MIGRATIONS: Array<(v: number) => void> = [
-    // v0 -> v1: create the schema; the stamp commits in the same transaction,
-    // so a crash can never leave the table without its version
     (clientVersion) => {
         withTransaction(() => {
             createUsageTable()
@@ -36,11 +30,8 @@ const MIGRATIONS: Array<(v: number) => void> = [
             run(`PRAGMA user_version = ${clientVersion + 1}`)
         })
     },
-    // v1 -> v2: migrate into incremental auto_vacuum mode so the retention
-    // sweep can hand nulled bodies' pages back to the OS. A populated db only
-    // takes the mode through VACUUM, which cannot run inside a transaction;
-    // re-running only re-VACUUMs, so a crash before the stamp resumes safely.
     (clientVersion) => {
+        // VACUUM cannot run inside a transaction; re-running on crash before stamping user_version is safe.
         console.log('usage db: migrating to incremental auto_vacuum (one-time VACUUM)')
         run('PRAGMA auto_vacuum = INCREMENTAL')
         run('VACUUM')
@@ -402,12 +393,6 @@ export function loadUsageStats (filters: UsageFilters = {}): UsageStats {
     }
 }
 
-/** Fold a series longer than 45 buckets into at most 45 groups so charts stay
- *  readable at long spans (e.g. a 1-year custom range yields 365 daily
- *  buckets). Group size = ceil(n / 45), so the group count is
- *  ceil(n / groupSize) <= 45; groups are consecutive runs of the present
- *  buckets, so a group's bucket timestamp is its first member's. seriesByModel
- *  is folded by the same bucket->group mapping so both charts stay in sync. */
 function mergeSeries (series: UsageBucket[], seriesByModel: UsageSeriesModelPoint[]): {series: UsageBucket[], seriesByModel: UsageSeriesModelPoint[]} {
     const MAX_BUCKETS = 45
     if (series.length <= MAX_BUCKETS) return {series, seriesByModel}
@@ -451,16 +436,6 @@ function mergeSeries (series: UsageBucket[], seriesByModel: UsageSeriesModelPoin
     }
 }
 
-/**
- * Sparse per-calendar-day buckets for the heatmap. Same filters as
- * loadUsageStats (AND-combined, success-only). Days with no rows are absent
- * from the result on purpose - the client treats a missing day as zero, so
- * the server never zero-fills. Each bucket's timestamp is the local-midnight
- * epoch ms of its calendar day, computed entirely in SQL so only one row per
- * day crosses the SQL boundary: date(...,'localtime') yields the row's local
- * day, and reinterpreting that day's '00:00' with the 'utc' modifier converts
- * local midnight back to a UTC epoch.
- */
 export function loadUsageHeatmap (filters: UsageFilters = {}): UsageBucket[] {
     if (!initialized) return []
     try {
@@ -552,10 +527,6 @@ export function applyModelAliases (alias: ModelAlias | undefined): number {
     }
 }
 
-/** One retention sweep: expire aged bodies and, when the sweep cleared some,
- *  hand their freed pages back to the OS. incremental_vacuum only reclaims
- *  on an auto_vacuum db (set up in initUsage); on any other db it is a
- *  no-op. */
 function sweepAgedBodies (retentionDays: number): void {
     if (expireUsageBodies(retentionDays) === 0) return
     try {
@@ -576,7 +547,7 @@ export function startRetentionSweep (retentionDays: number, intervalMs: number =
 
 export function expireUsageBodies (maxAgeDays: number): number {
     if (!initialized) return 0
-    if (maxAgeDays < 1) return 0 // 0 turns retention off
+    if (maxAgeDays < 1) return 0
     try {
         const cutoff = Date.now() - maxAgeDays * DAY
         const {changes} = run('UPDATE usage SET request_body = NULL, response_body = NULL WHERE time < ? AND status = 200 AND (request_body IS NOT NULL OR response_body IS NOT NULL)', [cutoff])

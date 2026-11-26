@@ -1,10 +1,7 @@
 import SwiftUI
 
-// The main window is owned by AppKit rather than a WindowGroup: closing a
-// WindowGroup window destroys it, which made reopening impossible (openWindow
-// actions go stale, and SwiftUI clears any NSWindowDelegate we install).
-// Keeping one NSWindow alive forever - "close" just orders it out - sidesteps
-// all of that while the status-bar item and server stay running.
+// Owned via AppKit instead of SwiftUI WindowGroup: closing a WindowGroup destroys
+// the window and breaks reopening while the menu-bar app stays running.
 @MainActor
 final class MainWindowController: NSObject, NSWindowDelegate {
     static let shared = MainWindowController()
@@ -51,7 +48,6 @@ struct CloseRouterApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
 
     var body: some Scene {
-        // No WindowGroup: the main window is managed by MainWindowController.
         Settings { EmptyView() }
     }
 }

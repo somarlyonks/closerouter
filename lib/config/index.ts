@@ -49,7 +49,6 @@ export interface RuntimeConfig {
      *  lets a client confirm the running server reflects the config it saved.
      *  Absent for programmatically built configs. */
     hash?: string
-    /** absent for programmatically built configs */
     path?: string
 }
 

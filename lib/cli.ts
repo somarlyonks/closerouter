@@ -109,10 +109,6 @@ function startDetached (configPath: string): void {
 
 const DRAIN_PERIOD_MS = 2_000
 
-/** Close the usage database, returning a teardown that stops the sweep and
- *  disables recording before the handle closes, so a late response 'close'
- *  handler drops its row instead of touching the dead handle. A remote db owns
- *  no handle here: its rows go to the owner's usage API instead. */
 function initStorage ({dbPath, retentionDays, alias}: RuntimeConfig): () => void {
     if (dbPath === undefined || isRemoteDb(dbPath)) return () => {}
     if (!sqliteAvailable()) {
@@ -148,18 +144,8 @@ function runServer (config: RuntimeConfig): void {
         }
         shuttingDown = true
         console.log(`received ${signal}, shutting down`)
-        // server.close stops accepting connections and fires its callback once the
-        // client connections drain; a remote usage row is posted after its response
-        // closes and no client waits on it, so the exit waits for the tracked set
-        // to empty instead of assuming the write landed. Only rows already on the
-        // wire are tracked - dropPendingUploads discards the ones still queued and
-        // closes the queue, so a shutdown never flushes an upload backlog and a
-        // response landing during the drain window cannot open a post either. It
-        // runs before abortAll so no post can be tracked after the abort.
-        // Parked keep-alive sockets are retired explicitly so the drain can begin. Past
-        // the deadline nothing left is worth waiting for: aborting settles the
-        // tracked requests (which runs the exit above) and closeAllConnections
-        // drops whichever client socket still holds server.close open.
+        // Close the upload queue before abortAll so no late post escapes tracking;
+        // closeIdleConnections retires parked keep-alive sockets that would block server.close.
         dropPendingUploads()
         server.close(() => upstream.whenIdle(exitWhenDrained))
         server.closeIdleConnections()

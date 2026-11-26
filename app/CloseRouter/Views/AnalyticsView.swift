@@ -126,7 +126,6 @@ final class AnalyticsViewModel: ObservableObject {
     /// target window is recomputed as the full aligned period containing
     /// `from ± period`, so month navigation always yields whole calendar
     /// months (Feb → Mar is a full 31-day March, not Mar 28).
-    /// fixed step and is a no-op.
     func navigate(_ direction: Int) {
         let component: Calendar.Component
         switch preset {

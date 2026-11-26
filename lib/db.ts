@@ -132,7 +132,9 @@ function requireDatabase (): DatabaseSync {
     return database
 }
 
-/** node:sqlite has no boolean storage class; 1 and 0 are SQLite's own numbers. */
+/** node:sqlite has no boolean storage class; 1 and 0 are SQLite's own numbers.
+ *  Every JS number binds as REAL (a bound 1000 has typeof(?)= 'real'), so a query
+ *  whose integer arithmetic must stay integral spells out CAST(? AS INTEGER). */
 function bindValue (param: SqlParam): BoundValue {
     if (typeof param === 'boolean') return param ? 1 : 0
     return param
@@ -178,7 +180,6 @@ function isQuoteStart (char: string): boolean {
     return QUOTE_STARTS.includes(char)
 }
 
-/** Index just past the quoted run that starts at `start`. */
 function skipQuoted (sql: string, start: number): number {
     const open = sql[start]
     const close = open === '[' ? ']' : open
