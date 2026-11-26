@@ -6,7 +6,7 @@ import type {AddressInfo} from 'net'
 import {proxyRequest, proxyGetRequest, isStalePooledSocketFailure} from '../lib/proxy'
 import type {RequestContext} from '../lib/router'
 import type {ResponseLog} from '../lib/server/logs/helper'
-import {createUpstreamTracker, applyCors, type UpstreamTracker} from '../lib/server/helper'
+import {createUpstreamTracker, applyCors, resolveTarget, type UpstreamTracker} from '../lib/server/helper'
 import {startMockBackend, sampleConfig, delay} from './helpers'
 
 /** Fill the shared globalAgent pool with `count` idle keep-alive sockets so
@@ -88,6 +88,27 @@ function rawRequest (
         req.end(options.body)
     })
 }
+
+test('resolveTarget normalizes base URL, default ports and IPv6 literals', () => {
+    assert.deepEqual(resolveTarget('https://api.example.com/v1', '/chat'), {
+        isHttps: true,
+        hostname: 'api.example.com',
+        port: 443,
+        path: '/v1/chat',
+        origin: 'https://api.example.com',
+    })
+    assert.deepEqual(resolveTarget('http://127.0.0.1:8080/', '/chat?x=1'), {
+        isHttps: false,
+        hostname: '127.0.0.1',
+        port: 8080,
+        path: '/chat?x=1',
+        origin: 'http://127.0.0.1:8080',
+    })
+    // a bracketed IPv6 literal is unbracketed for http.request's hostname
+    const v6 = resolveTarget('http://[::1]:6712', '/models')
+    assert.equal(v6.hostname, '::1')
+    assert.equal(v6.port, 6712)
+})
 
 test('proxyGetRequest returns status code and body', async () => {
     const backend = await startMockBackend((_req, res) => {

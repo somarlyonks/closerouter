@@ -373,6 +373,26 @@ test('dispatch returns before an async route handler answers, then serves its re
     assert.equal(res.captured.body, 'async body')
 })
 
+test('a synchronous route handler throw is answered with a 500', () => {
+    const stub = stubConsoleError()
+    const res = mockRes()
+    try {
+        handle(router(path('/'), () => {
+            throw new Error('sync boom')
+        }))(ctx(), res)
+    } finally {
+        stub.restore()
+    }
+
+    assert.equal(res.captured.statusCode, 500)
+    assert.equal(res.captured.headersSent, true)
+    assert.deepEqual(JSON.parse(res.captured.body), {
+        error: {message: 'Internal server error', type: 'server_error'},
+    })
+    assert.equal(stub.errors.length, 1)
+    assert.equal((stub.errors[0]![0] as Error).message, 'sync boom')
+})
+
 test('an async route handler rejection is answered with a 500 instead of an unhandled rejection', async () => {
     const stub = stubConsoleError()
     const res = mockRes()

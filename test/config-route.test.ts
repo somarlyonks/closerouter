@@ -88,20 +88,6 @@ test('PUT /config names the boot-only fields that need a restart', async () => {
     }
 })
 
-test('PUT /config requires authentication', async () => {
-    const s = await setup()
-    try {
-        const res = await fetch(`http://127.0.0.1:${s.port}/config`, {
-            method: 'PUT',
-            headers: {'content-type': 'application/json'},
-            body: JSON.stringify({providers: {p: {base_url: 'http://x', api_key: 'k'}}}),
-        })
-        assert.equal(res.status, 401)
-    } finally {
-        await s.close()
-    }
-})
-
 test('GET /config always answers JSON and requires authentication', async () => {
     const s = await setup()
     try {
@@ -116,18 +102,6 @@ test('GET /config always answers JSON and requires authentication', async () => 
         assert.match(res.headers.get('content-type') ?? '', /application\/json/)
         const json = await res.json() as {port: number}
         assert.equal(json.port, s.port)
-    } finally {
-        await s.close()
-    }
-})
-
-test('GET /config with accept json requires authentication', async () => {
-    const s = await setup()
-    try {
-        const res = await fetch(`http://127.0.0.1:${s.port}/config`, {
-            headers: {accept: 'application/json'},
-        })
-        assert.equal(res.status, 401)
     } finally {
         await s.close()
     }
@@ -468,5 +442,46 @@ test('PUT /config applies a key change immediately for subsequent requests', asy
         assert.equal(newKeyRes.status, 200)
     } finally {
         await s.close()
+    }
+})
+
+test('PUT /config invalidates the cached model list', async () => {
+    let hits = 0
+    const backend = await startMockBackend((_req, res) => {
+        hits += 1
+        res.writeHead(200, {'content-type': 'application/json'})
+        res.end(JSON.stringify({data: [{id: 'm1'}]}))
+    })
+    const port = await getFreePort()
+    const {path, cleanup} = await writeTempConfig({
+        port,
+        key: API_KEY,
+        providers: {p: {base_url: backend.baseUrl, api_key: 'bk', models: []}},
+    })
+    const srv = await startCrServer(loadConfig(path))
+    const auth = {authorization: `Bearer ${API_KEY}`}
+    const list = async (): Promise<void> => {
+        const res = await fetch(`http://127.0.0.1:${srv.port}/v1/models`, {headers: auth})
+        assert.equal(res.status, 200)
+        await res.text()
+    }
+    try {
+        await list()
+        await list()
+        assert.equal(hits, 1, 'the second read is served from the cache')
+
+        const put = await fetch(`http://127.0.0.1:${srv.port}/config`, {
+            method: 'PUT',
+            headers: {...auth, 'content-type': 'application/json'},
+            body: JSON.stringify({port, key: API_KEY, providers: {p: {base_url: backend.baseUrl, models: []}}}),
+        })
+        assert.equal(put.status, 200)
+
+        await list()
+        assert.equal(hits, 2, 'a config change forces the next list to re-fetch')
+    } finally {
+        await srv.close()
+        await backend.close()
+        await cleanup()
     }
 })

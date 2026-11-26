@@ -263,6 +263,23 @@ test('usage reads are forwarded to the remote db and the page stays local', asyn
     }
 })
 
+test('usage reads answer 502 when the owner is unreachable', async () => {
+    const deadPort = await getFreePort()
+    const server = await startCrServer(remoteConfig(`upstream:http://127.0.0.1:${deadPort}#${OWNER_KEY}`, {
+        port: await getFreePort(),
+    }))
+    try {
+        const res = await fetch(`http://127.0.0.1:${server.port}/logs`, {
+            headers: {accept: 'application/json', authorization: `Bearer ${API_KEY}`},
+        })
+        assert.equal(res.status, 502)
+        const json = await res.json() as {error: {type: string}}
+        assert.equal(json.error.type, 'upstream_error')
+    } finally {
+        await server.close()
+    }
+})
+
 test('GET /config reports the remote db without its key', async () => {
     const port = await getFreePort()
     const {path, cleanup} = await writeTempConfig({
