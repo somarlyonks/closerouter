@@ -2,7 +2,7 @@
 
 // Build preparation: run every step that turns sources into modules scriptc can
 // compile statically. Steps keep their own directory - assets/build.ts inlines
-// HTML/JSON, native/build.ts compiles the FFI shims listed in native/ffi.json.
+// HTML/JSON into the .html.ts / .json.ts modules a compiled program can import.
 // Runs under plain Node.
 
 import {spawnSync} from 'child_process'
@@ -13,7 +13,6 @@ const ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
 
 const STEPS = [
     'assets/build.ts',
-    'native/build.ts',
 ]
 
 function run (step: string): void {

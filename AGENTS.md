@@ -35,10 +35,7 @@
 │   │   ├── index.ts            # Load, validate config and inject defaults
 │   │   ├── json-schema.ts      # JSON Schema subset validator + defaults injection
 │   │   └── schema.json         # Config schema (embedded as schema.json.ts)
-│   ├── db/                     # SQLite over scriptc FFI
-│   │   ├── index.ts            # Connection bridge and query functions
-│   │   ├── shim.c              # FFI source, compiled in place to shim.o
-│   │   └── sqlite-demo.ts      # Standalone PoC harness for the FFI shim
+│   ├── db.ts                   # SQLite over node:sqlite: shared connection and query functions
 │   └── server/                 # HTTP server and routes
 │       ├── index.ts            # createServer, route mounting, shutdown
 │       ├── status.ts           # GET /status - alive check, versions
@@ -52,9 +49,6 @@
 ├── assets/                     # Shared web assets and the HTML build
 │   ├── build.ts                # Inlines /* @asset */ markers into lib HTML pages
 │   └── *.css|svg|js|html       # Shared snippets
-├── native/                     # FFI build
-│   ├── ffi.json                # FFI shim list consumed by scriptc
-│   └── build.ts                # Compiles the FFI shims in place
 ├── app/                        # macOS menu-bar client (SwiftUI, xcodegen project.yml)
 ├── plugin/                     # Integrations distributed outside the compiled binary
 │   └── pi-closerouter/         # pi package that adds a local closerouter as a pi provider
@@ -64,7 +58,7 @@
 │   ├── mock-server.js          # Standalone mock provider driven by mock-server.config.json
 │   └── seed-usage.js           # Backfill synthetic usage rows through the mock server
 ├── scripts/                    # Build and release tooling, run under plain Node
-│   ├── build.ts                # Build preparation: orchestrates assets/ + native/ builds
+│   ├── build.ts                # Build preparation: orchestrates the assets/ build
 │   ├── bump-version.ts         # Version bump, commit and tag for a release
 │   └── smoke-test.sh           # Starts a built binary and drives its HTTP surface
 ├── closerouter.json            # Sample / default config
@@ -75,7 +69,7 @@
 
 Due to the limit of `scriptc` runtime file reading, HTML pages and JSON documents are authored as source files under `lib` (e.g. `lib/server/logs/index.html`, `lib/config/schema.json`). They are **not** read at runtime - `assets/build.ts` converts each `.html` into a `.html.ts` module and each `.json` into a `.json.ts` module. Every generated module exports a fixed name (`html` for pages, `json` for documents). Import `.json.ts` modules with the explicit extension - scriptc resolves `'./schema.json'` to the raw JSON module, which it cannot compile statically.
 
-- **Run the build:** `node scripts/build.ts` orchestrates both build steps - `assets/build.ts` (HTML + JSON; scans `lib/server` and `lib/config` for `*.html` and `*.json`, also accepts a file or dir arg passed through) and `native/build.ts` (compiles the FFI C shims listed in `native/ffi.json` in place). The generated `.html.ts` / `.json.ts` files are **gitignored build artifacts** - always regenerate after editing a source `.html`/`.json`, and don't edit them by hand.
+- **Run the build:** `node scripts/build.ts` runs every step that turns a source into a module `scriptc` can compile: `assets/build.ts` (HTML + JSON; scans `lib/server` and `lib/config` for `*.html` and `*.json`, also accepts a file or dir arg passed through). The generated `.html.ts` / `.json.ts` files are **gitignored build artifacts** - always regenerate after editing a source `.html`/`.json`, and don't edit them by hand.
 
 ### Assets
 

@@ -357,7 +357,7 @@ export function loadUsageStats (filters: UsageFilters = {}): UsageStats {
 
         const {series, seriesByModel} = mergeSeries(
             all(
-                `SELECT (time / ?) * ? AS bucket,
+                `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket,
                         COUNT(*) AS count,
                         COALESCE(SUM(input_tokens), 0) AS in_tokens,
                         COALESCE(SUM(output_tokens), 0) AS out_tokens,
@@ -366,7 +366,7 @@ export function loadUsageStats (filters: UsageFilters = {}): UsageStats {
                 [bucketMs, bucketMs, ...params],
             ).map(collectMetericsByBucket),
             all(
-                `SELECT (time / ?) * ? AS bucket,
+                `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket,
                         COALESCE(model, '(unknown)') AS model,
                         COUNT(*) AS count,
                         COALESCE(SUM(input_tokens), 0) AS in_tokens,
@@ -457,7 +457,7 @@ function mergeSeries (series: UsageBucket[], seriesByModel: UsageSeriesModelPoin
  * from the result on purpose - the client treats a missing day as zero, so
  * the server never zero-fills. Each bucket's timestamp is the local-midnight
  * epoch ms of its calendar day, computed entirely in SQL so only one row per
- * day crosses the FFI boundary: date(...,'localtime') yields the row's local
+ * day crosses the SQL boundary: date(...,'localtime') yields the row's local
  * day, and reinterpreting that day's '00:00' with the 'utc' modifier converts
  * local midnight back to a UTC epoch.
  */

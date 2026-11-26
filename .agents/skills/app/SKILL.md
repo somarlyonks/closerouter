@@ -20,7 +20,7 @@ tracked in **`closerouter.todo`** (see the `todo` skill). This skill is the impl
 - **Release app only:** `npm run build:app` - runs `prebuild:app` (xcodegen) then xcodebuild; the
   "Embed closerouter binary" phase rebuilds `dist/closerouter` on every app build. Output lands in
   **`dist/CloseRouter.app`** (built under `dist/xcodebuild/` and copied up for easy access).
-- **Binary only:** `npm run build:cli` (`scriptc build lib/cli.ts --ffi native/ffi.json -o dist/closerouter`).
+- **Binary only:** `npm run build:cli` (`scriptc build lib/cli.ts --strip --optimization=speed -o dist/closerouter`).
 - **Disk image (.dmg) only:** `npm run build:dmg` (`app/scripts/make-dmg.sh`) packages the built
   `dist/CloseRouter.app` into `dist/CloseRouter.dmg` with the conventional drag-to-Applications
   layout (app + `/Applications` symlink). Uses only built-in tools (`diskutil image create`, `PlistBuddy`).
