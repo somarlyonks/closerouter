@@ -1,9 +1,9 @@
 import * as http from 'http'
 import * as https from 'https'
-import type {OutgoingHttpHeaders, ServerResponse} from 'http'
+import type {ServerResponse} from 'http'
 import {respondError, router, type RequestContext, type RequestHandler, type Route} from '../../router'
 import {resolveTarget, type UpstreamTracker} from '../helper'
-import {isRemoteDb, parseRemoteDb, type ModelAlias, type RemoteUsageDb, type RuntimeConfig} from '../../config'
+import {isRemoteDb, parseRemoteDb, type RemoteUsageDb, type RuntimeConfig} from '../../config'
 import {applyAlias, recordUsage, type UsageEntry} from './db'
 
 export interface UsageCounts {
@@ -14,7 +14,10 @@ export interface UsageCounts {
 
 export interface ResponseLog {
     status?: number
-    headers?: OutgoingHttpHeaders
+    /** Response headers as they went to the client, each value already joined.
+     *  Declared as the record the relayers produce, so logging a response never
+     *  converts one dictionary into another layout. */
+    headers?: Record<string, string>
     body?: string
     firstTokenAt?: number
     lastTokenAt?: number
@@ -142,20 +145,19 @@ export function dropPendingUploads (): void {
 /** Owned db: insert in-process. Remote db: queue the row and upload it off the
  *  response path, dropping it rather than ever waiting for the owner. A queued
  *  row that never gets posted - queue full, owner down, process exiting - is
- *  dropped on purpose, so no caller waits on delivery. */
+ *  dropped on purpose, so no caller waits on delivery. The row belongs to the
+ *  recorder from here on, so it is aliased in place: rebuilding it would also
+ *  re-order its keys under another layout. */
 export function recordUsageEntry (entry: UsageEntry, config: RuntimeConfig, upstream?: UpstreamTracker): void {
     if (config.dbPath === undefined) return
-    const row = withAliasedModel(entry, config.alias)
+    // Mutate in place rather than spreading to preserve compiled record key order.
+    entry.model = applyAlias(config.alias, entry.provider, entry.model)
     const remote = parseRemoteDb(config.dbPath)
     if (remote === undefined) {
-        recordUsage(row)
+        recordUsage(entry)
         return
     }
-    enqueueUpload(row, remote, upstream)
-}
-
-function withAliasedModel (entry: UsageEntry, alias: ModelAlias): UsageEntry {
-    return {...entry, model: applyAlias(alias, entry.provider, entry.model)}
+    enqueueUpload(entry, remote, upstream)
 }
 
 function enqueueUpload (row: UsageEntry, remote: RemoteUsageDb, upstream?: UpstreamTracker): void {
@@ -205,7 +207,9 @@ function shedQueuedBodies (queue: PendingUpload[], budgetChars: number): number 
     for (let i = queue.length - 1; i >= 0 && retained > budgetChars; i--) {
         const chars = rowBodyChars(queue[i].row)
         if (chars === 0) continue
-        queue[i].row = {...queue[i].row, requestBody: undefined, responseBody: undefined}
+        // Clear in place to preserve compiled record key order.
+        queue[i].row.requestBody = undefined
+        queue[i].row.responseBody = undefined
         retained -= chars
         shed += 1
     }

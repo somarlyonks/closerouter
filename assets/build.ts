@@ -5,8 +5,8 @@ import {basename, dirname, join} from 'path'
 
 // Convert .html/.json sources under lib/ into .ts modules so scriptc can
 // embed/serve them with no runtime file read. Each module exports a fixed
-// name - `html` (template string) or `json` (verbatim object literal) - which
-// importers alias locally, e.g.:
+// name - `html` (template string) or `json` (the document as an untyped value) -
+// which importers alias locally, e.g.:
 //   import {html as indexHTML} from './index.html'
 //   import {json as schema} from './schema.json.ts'
 //
@@ -69,8 +69,11 @@ function buildHtml (htmlPath: string): void {
 
 function buildJson (jsonPath: string): void {
     const out = jsonPath + '.ts'
-    // The JSON document is itself a valid TS expression, embed it verbatim.
-    writeFileSync(out, `export const json = /* ${basename(jsonPath)} */ ${readFileSync(jsonPath, 'utf8').trimEnd()}\n`)
+    // The document is itself a valid TS expression, embed it verbatim. It is
+    // typed as unknown because a document is data: a consumer reads it, and
+    // typing it by its literal shape would make that read convert (and copy)
+    // the whole document into the layout the consumer declares.
+    writeFileSync(out, `export const json: unknown = /* ${basename(jsonPath)} */ ${readFileSync(jsonPath, 'utf8').trimEnd()}\n`)
 }
 
 function collectTargets (args: string[]): string[] {

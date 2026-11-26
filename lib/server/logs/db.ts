@@ -299,8 +299,8 @@ function collectMetericsByKey (row: SqlRow): UsageGroup {
 }
 
 function collectMetericsByBucket (row: SqlRow): UsageBucket {
-    const metrics = rowMetrics(row)
-    return {...metrics, bucket: asNum(row.bucket)}
+    const {count, inTokens, outTokens, cachedTokens} = rowMetrics(row)
+    return {bucket: asNum(row.bucket), count, inTokens, outTokens, cachedTokens}
 }
 
 export function loadUsageStats (filters: UsageFilters = {}): UsageStats {

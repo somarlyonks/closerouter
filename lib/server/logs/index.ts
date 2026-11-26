@@ -153,8 +153,10 @@ export function logMiddleware (ctx: RequestContext, res: ServerResponse) {
         const firstTokenAt = responseLog.firstTokenAt
         const lastTokenAt = responseLog.lastTokenAt
 
+        // Fields are listed in `UsageEntry`'s declaration order: the token counts
+        // come last so the row enumerates its keys the same way under Node and as
+        // a compiled record.
         bodyText.then(raw => safeLog('record usage', () => recordUsageEntry({
-            ...usage,
             requestId: id,
             time: startedAt,
             method: req.method!,
@@ -167,6 +169,9 @@ export function logMiddleware (ctx: RequestContext, res: ServerResponse) {
             generationMs: firstTokenAt !== undefined && lastTokenAt !== undefined ? lastTokenAt - firstTokenAt : undefined,
             requestBody: raw.length > 0 ? raw.slice(0, MAX_BODY) : undefined,
             responseBody: responseLog.body,
+            inputTokens: usage.inputTokens,
+            outputTokens: usage.outputTokens,
+            cachedTokens: usage.cachedTokens,
         }, env.config, env.upstream)))
     })
 }
