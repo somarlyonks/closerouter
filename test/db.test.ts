@@ -222,16 +222,15 @@ function sqlTests (): void {
         assert.equal(rows[0]!.model as string, 'DeepSeek-V4.1-Flash', 'the owner never rewrites what it receives')
     })
 
-    test('recordUsageEntry writes an owned db in-process, aliasing the model', () => {
+    test('recordUsageEntry writes an owned db in-process without touching the caller row', () => {
         openDatabase(':memory:')
         initUsage()
-        recordUsageEntry(
-            {requestId: 'local', time: 1, method: 'POST', path: '/v1/x', provider: 'SCNet', model: 'DeepSeek-V4.1-Flash', status: 200},
-            {...statusConfig(':memory:'), alias: {'scnet/deepseek-v4.1-flash': 'deepseek-v4.1-flash'}},
-        )
+        const entry = {requestId: 'local', time: 1, method: 'POST', path: '/v1/x', provider: 'SCNet', model: 'deepseek-v4.1-flash', status: 200}
+        recordUsageEntry(entry, {...statusConfig(':memory:'), alias: {'scnet/deepseek-v4.1-flash': 'unused'}})
         const row = get('SELECT provider, model FROM usage WHERE request_id = ?', ['local'])
-        assert.equal(row?.model as string, 'deepseek-v4.1-flash', 'the recording instance applies its own alias map')
+        assert.equal(row?.model as string, 'deepseek-v4.1-flash', 'recording stores the row it is handed')
         assert.equal(row?.provider as string, 'SCNet', 'the provider column is never rewritten')
+        assert.equal(entry.model, 'deepseek-v4.1-flash', 'aliasing belongs to the request middleware, not to recording')
     })
 
     test('recordUsageEntry drops the row when dbPath is undefined', () => {

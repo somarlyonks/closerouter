@@ -4,7 +4,7 @@ import type {ServerResponse} from 'http'
 import {respondError, router, type RequestContext, type RequestHandler, type Route} from '../../router'
 import {resolveTarget, type UpstreamTracker} from '../helper'
 import {isRemoteDb, parseRemoteDb, type RemoteUsageDb, type RuntimeConfig} from '../../config'
-import {applyAlias, recordUsage, type UsageEntry} from './db'
+import {recordUsage, type UsageEntry} from './db'
 
 export interface UsageCounts {
     inputTokens?: number
@@ -112,58 +112,6 @@ interface PendingUpload {
     upstream?: UpstreamTracker
 }
 
-const pendingUploads: PendingUpload[] = []
-let activeUploads = 0
-let drainScheduled = false
-let uploadsClosed = false
-let droppedRows = 0
-let shedBodies = 0
-
-export function dropPendingUploads (): void {
-    uploadsClosed = true
-    if (pendingUploads.length === 0) return
-    const dropped = pendingUploads.length
-    pendingUploads.length = 0
-    console.error(`shutdown: dropped ${dropped} queued usage row(s)`)
-}
-
-export function recordUsageEntry (entry: UsageEntry, config: RuntimeConfig, upstream?: UpstreamTracker): void {
-    if (config.dbPath === undefined) return
-    // Mutate in place rather than spreading to preserve compiled record key order.
-    entry.model = applyAlias(config.alias, entry.provider, entry.model)
-    const remote = parseRemoteDb(config.dbPath)
-    if (remote === undefined) {
-        recordUsage(entry)
-        return
-    }
-    enqueueUpload(entry, remote, upstream)
-}
-
-function enqueueUpload (row: UsageEntry, remote: RemoteUsageDb, upstream?: UpstreamTracker): void {
-    if (uploadsClosed) {
-        console.error(`usage row ${row.requestId} dropped: shutting down`)
-        return
-    }
-    if (pendingUploads.length >= USAGE_QUEUE_LIMIT) {
-        droppedRows += 1
-        if (droppedRows === 1 || droppedRows % 100 === 0) {
-            console.error(`usage upload queue full: dropped ${droppedRows} row(s)`)
-        }
-        return
-    }
-    pendingUploads.push({row, remote, upstream})
-    logShedBodies(shedQueuedBodies(pendingUploads, USAGE_QUEUED_BODY_CHARS))
-    scheduleDrain()
-}
-
-function logShedBodies (shed: number): void {
-    if (shed === 0) return
-    shedBodies += shed
-    if (shedBodies === 1 || shedBodies % 100 === 0) {
-        console.error(`usage upload queue shed bodies from ${shedBodies} row(s)`)
-    }
-}
-
 function rowBodyChars (row: UsageEntry): number {
     return (row.requestBody?.length ?? 0) + (row.responseBody?.length ?? 0)
 }
@@ -189,78 +137,151 @@ function shedQueuedBodies (queue: PendingUpload[], budgetChars: number): number 
     return shed
 }
 
-// Serializing and sending must not ride the response that just closed.
-function scheduleDrain (): void {
-    if (drainScheduled) return
-    drainScheduled = true
-    setTimeout(drainUploads, 0)
+export interface UsageUploads {
+    enqueue: (row: UsageEntry, remote: RemoteUsageDb, upstream?: UpstreamTracker) => void
+    /** Close for good: queued rows are dropped and every later row is refused. */
+    close: () => void
 }
 
-/** One row per tick: serializing a row can cost MAX_BODY, so filling all four
- *  slots in a single tick would stall the event loop for four rows' worth. The
- *  remaining slots are filled by later ticks and by each settle. */
-function drainUploads (): void {
-    drainScheduled = false
-    if (pendingUploads.length === 0 || activeUploads >= MAX_CONCURRENT_UPLOADS) return
-    activeUploads += 1
-    postUsageEntry(pendingUploads.shift()!, () => {
-        activeUploads -= 1
-        if (pendingUploads.length > 0) scheduleDrain()
-    })
-    if (pendingUploads.length > 0 && activeUploads < MAX_CONCURRENT_UPLOADS) scheduleDrain()
-}
+/** Rows wait here instead of on the response they came from: enqueue returns at
+ *  once, one row leaves the queue per tick with at most four posts in flight, and
+ *  a row that cannot be posted promptly is dropped rather than delayed. */
+export function createUsageUploads (): UsageUploads {
+    const pending: PendingUpload[] = []
+    let active = 0
+    let drainScheduled = false
+    let closed = false
+    let droppedRows = 0
+    let shedBodies = 0
 
-/** Post one queued row. `onSettled` runs exactly once, however the post ends -
- *  a setup failure caught below settles the slot instead of leaking it. */
-function postUsageEntry ({row, remote: {url, key}, upstream}: PendingUpload, onSettled: () => void): void {
-    let settled = false
-    let untrack: (() => void) | undefined
-    const settle = (): void => {
-        if (settled) return
-        settled = true
-        untrack?.()
-        onSettled()
-    }
-
-    try {
-        const body = JSON.stringify(row)
-        const target = resolveTarget(url, '/logs')
-        const request = target.isHttps ? https.request : http.request
-
-        const req = request({
-            hostname: target.hostname,
-            port: target.port,
-            path: target.path,
-            method: 'POST',
-            agent: false,
-            headers: {
-                'accept': 'application/json',
-                'authorization': `Bearer ${key}`,
-                'content-type': 'application/json',
-                'content-length': Buffer.byteLength(body).toString(),
-            },
-        }, (res) => {
-            res.resume()
-            if ((res.statusCode ?? 0) >= 300) {
-                console.error(`usage row ${row.requestId} rejected by ${target.origin}: HTTP ${res.statusCode}`)
+    function enqueue (row: UsageEntry, remote: RemoteUsageDb, upstream?: UpstreamTracker): void {
+        if (closed) {
+            console.error(`usage row ${row.requestId} dropped: shutting down`)
+            return
+        }
+        if (pending.length >= USAGE_QUEUE_LIMIT) {
+            droppedRows += 1
+            if (droppedRows === 1 || droppedRows % 100 === 0) {
+                console.error(`usage upload queue full: dropped ${droppedRows} row(s)`)
             }
-        })
-
-        untrack = upstream?.track(() => req.destroy(new Error('aborted before the owner answered')))
-
-        req.on('close', settle)
-        req.setTimeout(USAGE_REQUEST_TIMEOUT_MS, () => {
-            req.destroy(new Error(`usage API ${target.origin} timed out after ${USAGE_REQUEST_TIMEOUT_MS}ms`))
-        })
-        req.on('error', (e: Error) => {
-            settle()
-            console.error(`usage row ${row.requestId} not stored (${target.origin}): ${e.message}`)
-        })
-        req.end(body)
-    } catch (e) {
-        settle()
-        console.error(`usage row ${row.requestId} not stored: ${e instanceof Error ? e.message : String(e)}`)
+            return
+        }
+        pending.push({row, remote, upstream})
+        logShedBodies(shedQueuedBodies(pending, USAGE_QUEUED_BODY_CHARS))
+        scheduleDrain()
     }
+
+    function close (): void {
+        closed = true
+        if (pending.length === 0) return
+        const dropped = pending.length
+        pending.length = 0
+        console.error(`shutdown: dropped ${dropped} queued usage row(s)`)
+    }
+
+    function logShedBodies (shed: number): void {
+        if (shed === 0) return
+        shedBodies += shed
+        if (shedBodies === 1 || shedBodies % 100 === 0) {
+            console.error(`usage upload queue shed bodies from ${shedBodies} row(s)`)
+        }
+    }
+
+    // Serializing and sending must not ride the response that just closed.
+    function scheduleDrain (): void {
+        if (drainScheduled) return
+        drainScheduled = true
+        setTimeout(drain, 0)
+    }
+
+    /** One row per tick: serializing a row can cost MAX_BODY, so filling all four
+     *  slots in a single tick would stall the event loop for four rows' worth. The
+     *  remaining slots are filled by later ticks and by each settle. */
+    function drain (): void {
+        drainScheduled = false
+        if (pending.length === 0 || active >= MAX_CONCURRENT_UPLOADS) return
+        active += 1
+        post(pending.shift()!, () => {
+            active -= 1
+            if (pending.length > 0) scheduleDrain()
+        })
+        if (pending.length > 0 && active < MAX_CONCURRENT_UPLOADS) scheduleDrain()
+    }
+
+    /** Post one queued row. `onSettled` runs exactly once, however the post ends -
+     *  a setup failure caught below settles the slot instead of leaking it. */
+    function post ({row, remote: {url, key}, upstream}: PendingUpload, onSettled: () => void): void {
+        let settled = false
+        let untrack: (() => void) | undefined
+        const settle = (): void => {
+            if (settled) return
+            settled = true
+            untrack?.()
+            onSettled()
+        }
+
+        try {
+            const body = JSON.stringify(row)
+            const target = resolveTarget(url, '/logs')
+            const request = target.isHttps ? https.request : http.request
+
+            const req = request({
+                hostname: target.hostname,
+                port: target.port,
+                path: target.path,
+                method: 'POST',
+                agent: false,
+                headers: {
+                    'accept': 'application/json',
+                    'authorization': `Bearer ${key}`,
+                    'content-type': 'application/json',
+                    'content-length': Buffer.byteLength(body).toString(),
+                },
+            }, (res) => {
+                res.resume()
+                if ((res.statusCode ?? 0) >= 300) {
+                    console.error(`usage row ${row.requestId} rejected by ${target.origin}: HTTP ${res.statusCode}`)
+                }
+            })
+
+            untrack = upstream?.track(() => req.destroy(new Error('aborted before the owner answered')))
+
+            req.on('close', settle)
+            req.setTimeout(USAGE_REQUEST_TIMEOUT_MS, () => {
+                req.destroy(new Error(`usage API ${target.origin} timed out after ${USAGE_REQUEST_TIMEOUT_MS}ms`))
+            })
+            req.on('error', (e: Error) => {
+                settle()
+                console.error(`usage row ${row.requestId} not stored (${target.origin}): ${e.message}`)
+            })
+            req.end(body)
+        } catch (e) {
+            settle()
+            console.error(`usage row ${row.requestId} not stored: ${e instanceof Error ? e.message : String(e)}`)
+        }
+    }
+
+    return {enqueue, close}
+}
+
+/** The process-wide queue: one instance serves every request, and closing it is
+ *  final because a shutdown must never restart uploads. */
+const uploads = createUsageUploads()
+
+/** Store one row through the path its storage takes: an owned db inserts it
+ *  in-process, a remote db queues it for the owner's usage API. */
+export function recordUsageEntry (entry: UsageEntry, config: RuntimeConfig, upstream?: UpstreamTracker): void {
+    if (config.dbPath === undefined) return
+    const remote = parseRemoteDb(config.dbPath)
+    if (remote === undefined) {
+        recordUsage(entry)
+        return
+    }
+    uploads.enqueue(entry, remote, upstream)
+}
+
+export function dropPendingUploads (): void {
+    uploads.close()
 }
 
 export function forwardToRemoteDb (handler: RequestHandler | Route[]): Route[] {
