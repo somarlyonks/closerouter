@@ -11,7 +11,7 @@ provider or model to closerouter makes it appear in pi on the next refresh.
 ## Install
 
 ```bash
-pi install ./plugin/pi-closerouter
+pi install git:github.com/somarlyonks/closerouter/plugin/pi-closerouter
 ```
 
 Try it for one run without changing settings:
