@@ -7,7 +7,7 @@ import assert from 'node:assert/strict'
 import type {ServerResponse} from 'http'
 import {displayDbPath, loadConfig, parseConfig, parseRemoteDb, printServerConfig, resolveDbPath, type RuntimeConfig} from '../lib/config'
 import {createUpstreamTracker} from '../lib/server/helper'
-import {MAX_BODY, USAGE_QUEUE_LIMIT, USAGE_QUEUED_BODY_CHARS, dropPendingUploads, recordUsageEntry} from '../lib/server/logs/helper'
+import {MAX_BODY, USAGE_QUEUE_LIMIT, USAGE_QUEUED_BODY_CHARS, createUsageUploads, recordUsageEntry} from '../lib/server/logs/helper'
 import type {UsageEntry} from '../lib/server/logs/db'
 import {captureExit, delay, getFreePort, startCrServer, startMockBackend, stubConsoleError, writeTempConfig} from './helpers'
 
@@ -159,14 +159,12 @@ test('loadConfig keeps the remote db string verbatim without path resolution', a
     }
 })
 
-test('recording posts the row to the remote db with its key and the writer alias', async () => {
+test('recording posts the row to the remote db with its key', async () => {
     const owner = await startMockBackend()
     try {
         const errors = stubConsoleError()
         try {
-            recordUsageEntry(sampleEntry(), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`, {
-                alias: {'p/m': 'canonical-m'},
-            }))
+            recordUsageEntry(sampleEntry(), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`))
             await delay(100)
         } finally {
             errors.restore()
@@ -179,7 +177,7 @@ test('recording posts the row to the remote db with its key and the writer alias
         const row = JSON.parse(owner.requests[0].body) as Record<string, unknown>
         assert.equal(row.requestId, 'req-1')
         assert.equal(row.provider, 'p')
-        assert.equal(row.model, 'canonical-m', 'the recording instance applies its own alias map')
+        assert.equal(row.model, 'm', 'recording ships the row the middleware handed it')
     } finally {
         await owner.close()
     }
@@ -481,27 +479,27 @@ function countNotStored (errors: unknown[][]): number {
     return errors.filter(args => String(args[0]).includes('not stored')).length
 }
 
-// Last in this file: it closes the upload queue for the rest of the process,
-// which is what a shutdown does.
 test('shutdown drops the queued rows and closes the queue', async () => {
     const owner = await startMockBackend(() => {}) // reads the rows, never answers
+    const remote = {url: owner.baseUrl, key: OWNER_KEY}
+    const uploads = createUsageUploads()
     const upstream = createUpstreamTracker()
     const errors = stubConsoleError()
     try {
         for (let i = 0; i < 6; i++) {
-            recordUsageEntry(numberedEntry(i), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`), upstream)
+            uploads.enqueue(numberedEntry(i), remote, upstream)
         }
         await waitFor(() => owner.requests.length === 4, 5000)
         assert.equal(upstream.size(), 4, 'the rows on the wire are tracked')
 
-        dropPendingUploads()
+        uploads.close()
         assert.equal(upstream.size(), 4, 'dropping the backlog leaves the rows on the wire alone')
         assert.ok(
             errors.errors.some(args => String(args[0]).includes('dropped 2 queued usage row(s)')),
             'the dropped backlog is logged with its count',
         )
 
-        recordUsageEntry(numberedEntry(99), remoteConfig(`upstream:${owner.baseUrl}#${OWNER_KEY}`), upstream)
+        uploads.enqueue(numberedEntry(99), remote, upstream)
         await delay(50)
         assert.equal(owner.requests.length, 4, 'a row recorded during shutdown is not posted')
         assert.ok(

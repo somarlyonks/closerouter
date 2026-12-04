@@ -3,7 +3,7 @@ import {randomUUIDv7} from 'crypto'
 import {router, needsAuth, withMethod, path, handleHTML, handleBadRequest, readRequestBody, respondError, type RequestContext} from '../../router'
 import {MAX_BODY, applySSEFrame, applyUsageObject, forwardToRemoteDb, parseUsageEntry, recordUsageEntry, safeLog} from './helper'
 import type {UsageCounts} from './helper'
-import {loadUsage, loadUsageBody, recordUsage, type UsageEntry, type UsageLogQuery} from './db'
+import {applyAlias, loadUsage, loadUsageBody, recordUsage, type UsageEntry, type UsageLogQuery} from './db'
 import {html as indexHTML} from './index.html'
 
 const MAX_USAGE_ENTRY_BYTES = 8 * 1024 * 1024
@@ -160,7 +160,7 @@ export function logMiddleware (ctx: RequestContext, res: ServerResponse) {
             method: req.method!,
             path: req.url!,
             provider,
-            model,
+            model: applyAlias(env.config.alias, provider, model),
             status: responseLog.status ?? (res.headersSent ? res.statusCode : undefined),
             durationMs: Date.now() - startedAt,
             ttftMs: firstTokenAt !== undefined ? firstTokenAt - startedAt : undefined,
