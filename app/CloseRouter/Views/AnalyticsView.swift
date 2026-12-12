@@ -47,6 +47,7 @@ final class AnalyticsViewModel: ObservableObject {
         let to: Date
         let provider: String?
         let model: String?
+        let includeHeatmap: Bool
     }
 
     /// Outcome of one load, published only by the generation that owns it.
@@ -76,7 +77,8 @@ final class AnalyticsViewModel: ObservableObject {
             from: from,
             to: to,
             provider: selectedProvider,
-            model: selectedModel
+            model: selectedModel,
+            includeHeatmap: preset == .year
         )
         isLoading = true
         loadError = nil
@@ -96,7 +98,8 @@ final class AnalyticsViewModel: ObservableObject {
                 from: query.from,
                 to: query.to,
                 provider: query.provider,
-                model: query.model
+                model: query.model,
+                includeHeatmap: query.includeHeatmap
             ))
         } catch {
             return .failed(error.localizedDescription)
@@ -668,6 +671,7 @@ struct AnalyticsView: View {
         let totalOut = points.reduce(0) { $0 + $1.outTokens }
         let count = points.reduce(0) { $0 + $1.count }
         let header = hoverHeader(bucket, stats)
+        let colorByModel = modelColorMap(stats)
         return VStack(alignment: .leading, spacing: 4) {
             Text(header)
                 .font(.caption2)
@@ -675,7 +679,7 @@ struct AnalyticsView: View {
             ForEach(points) { p in
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(modelColor(in: stats, model: p.model))
+                        .fill(colorByModel[p.model] ?? .accentColor)
                         .frame(width: 7, height: 7)
                     Text(p.model)
                         .font(.caption)
@@ -746,11 +750,11 @@ struct AnalyticsView: View {
         return (domain.isEmpty ? ["Tokens"] : domain, range)
     }
 
-    /// The color a model gets from the stable scale, so hover cards match the bars.
-    private func modelColor(in stats: APIClient.AnalyticsStats, model: String) -> Color {
+    private func modelColorMap(_ stats: APIClient.AnalyticsStats) -> [String: Color] {
         let domain = Array(Set(stats.seriesByModel.map(\.model))).sorted()
-        guard let index = domain.firstIndex(of: model) else { return .accentColor }
-        return modelPalette[index % modelPalette.count]
+        return Dictionary(uniqueKeysWithValues: domain.enumerated().map {
+            ($0.element, modelPalette[$0.offset % modelPalette.count])
+        })
     }
 
     // MARK: Heatmap (Year only)
