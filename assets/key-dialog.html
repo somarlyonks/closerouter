@@ -60,11 +60,4 @@
 
         return key
     }
-
-    document.getElementById('key')?.addEventListener('keydown', (e) => {
-        if (e.key === 'Enter') {
-            e.preventDefault()
-            document.getElementById('key-dialog')?.close('confirm')
-        }
-    })
 </script>

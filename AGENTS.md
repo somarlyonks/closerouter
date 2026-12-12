@@ -73,9 +73,9 @@ Due to the limit of `scriptc` runtime file reading, HTML pages and JSON document
 
 ### Assets
 
-Shared assets live in the root `assets/` directory (`index.css`, `logo.svg`, `toast.js`, `key-dialog.html`, `footer.html`). Any ancestor `assets/` dir is discovered by `findAssetsDir` (walks up from the HTML file).
+Shared assets live in the root `assets/` directory (`index.css`, `logo.svg`, `toast.js`, `key-dialog.html`). Any ancestor `assets/` dir is discovered by `findAssetsDir` (walks up from the HTML file).
 
-A file inside an assets dir is inlined into the HTML via a marker comment `/* @asset <name> */` (e.g. `/* @asset index.css */`, `/* @asset footer.html */`). The marker is replaced with the file's contents (trimmed) during the build step, so shared styles, scripts, and fragments live in one place with no runtime requests.
+A file inside an assets dir is inlined into the HTML via a marker comment `/* @asset <name> */` (e.g. `/* @asset index.css */`, `/* @asset key-dialog.html */`). The marker is replaced with the file's contents (trimmed) during the build step, so shared styles, scripts, and fragments live in one place with no runtime requests.
 
 Rules for authored HTML:
 - The rendered HTML must **not contain `\${`** - no template variables, since the content becomes a template literal.

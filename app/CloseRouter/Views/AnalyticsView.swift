@@ -484,7 +484,6 @@ struct AnalyticsView: View {
                             Image(systemName: "chevron.left")
                         }
                         .buttonStyle(.borderless)
-                        .disabled(!canNavigateBack)
                         .help("Previous \(stepName)")
 
                         Button {
@@ -627,10 +626,6 @@ struct AnalyticsView: View {
         case .month: "month"
         case .year: "year"
         }
-    }
-
-    private var canNavigateBack: Bool {
-        true
     }
 
     /// Forward is off once the window already includes the present -

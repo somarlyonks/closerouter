@@ -5,31 +5,19 @@ function toast ({
     type = 'info',
     timeout = 3000,
     promise,
-    confirmText,
-    cancelText,
-    onConfirm,
-    onCancel,
     onClose,
 }) {
     const $dialog = document.createElement('dialog')
-    const position = 'bottom-right'
     $dialog.tabIndex = -1
     $dialog.className = 'toast'
-    const [y, x] = position.split('-')
-    $dialog.dataset.xPosition = x
-    $dialog.dataset.yPosition = y
     $dialog.dataset.type = type
 
     attachHeader()
     attachContent()
-    attachFooter()
     document.body.appendChild($dialog)
 
     $dialog.addEventListener('close', function () {
         if (onClose) onClose()
-
-        if (this.returnValue === 'confirm' && onConfirm) onConfirm()
-        if (this.returnValue === 'cancel' && onCancel) onCancel()
 
         this.addEventListener('transitionend', function () {
             this.remove()
@@ -75,28 +63,5 @@ function toast ({
         $content.className = 'content'
         $content.textContent = message
         $dialog.appendChild($content)
-    }
-
-    function attachFooter () {
-        if (!confirmText && !cancelText) return
-
-        const $form = document.createElement('form')
-        $form.method = 'dialog'
-        $form.className = 'footer'
-        if (cancelText) {
-            const $button = document.createElement('button')
-            $button.value = 'cancel'
-            $button.className = 'button button-cancel'
-            $button.textContent = cancelText
-            $form.appendChild($button)
-        }
-        if (confirmText) {
-            const $button = document.createElement('button')
-            $button.value = 'confirm'
-            $button.className = 'button button-primary'
-            $button.textContent = confirmText
-            $form.appendChild($button)
-        }
-        $dialog.appendChild($form)
     }
 }
