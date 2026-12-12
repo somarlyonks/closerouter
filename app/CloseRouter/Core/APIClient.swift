@@ -181,13 +181,21 @@ enum APIClient {
     }
 
     /// GET /usage with analytics filters as query params (from/to as Date, optional provider/model).
-    static func getAnalytics(port: Int, key: String, from: Date?, to: Date?, provider: String?, model: String?) async throws -> AnalyticsStats {
+    static func getAnalytics(
+        port: Int,
+        key: String,
+        from: Date?,
+        to: Date?,
+        provider: String?,
+        model: String?,
+        includeHeatmap: Bool = false
+    ) async throws -> AnalyticsStats {
         var items: [URLQueryItem] = []
         if let from { items.append(URLQueryItem(name: "from", value: String(Int64(from.timeIntervalSince1970 * 1000)))) }
         if let to { items.append(URLQueryItem(name: "to", value: String(Int64(to.timeIntervalSince1970 * 1000)))) }
         if let provider { items.append(URLQueryItem(name: "provider", value: provider)) }
         if let model { items.append(URLQueryItem(name: "model", value: model)) }
-        items.append(URLQueryItem(name: "heatmap", value: "1"))
+        if includeHeatmap { items.append(URLQueryItem(name: "heatmap", value: "1")) }
         return try await send(path: "usage", queryItems: items, port: port, key: key, errorPrefix: "Failed to load analytics")
     }
 
