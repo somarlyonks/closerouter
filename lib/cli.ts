@@ -3,7 +3,7 @@ import {readFileSync} from 'fs'
 import {spawn} from 'child_process'
 import {startServer} from './server'
 import {loadConfig, parseConfig, printServerConfig, isRemoteDb, type RuntimeConfig} from './config'
-import {sqliteAvailable, openDatabase, closeDatabase, run, getSqliteVersion} from './db'
+import {sqliteAvailable, openDatabase, closeDatabase, exec, getSqliteVersion} from './db'
 import {closeUsageLog, initUsage, applyModelAliases, startRetentionSweep} from './server/logs/db'
 import {dropPendingUploads} from './server/logs/helper'
 import packageJson from '../package.json' with {type: 'json'}
@@ -116,7 +116,7 @@ function initStorage ({dbPath, retentionDays, alias}: RuntimeConfig): () => void
         return () => {}
     }
     openDatabase(dbPath)
-    run('PRAGMA journal_mode=WAL')
+    exec('PRAGMA journal_mode=WAL')
     initUsage()
     applyModelAliases(alias)
     const sweep = startRetentionSweep(retentionDays)

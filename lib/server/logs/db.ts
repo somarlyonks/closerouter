@@ -1,4 +1,4 @@
-import {sqliteAvailable, all, get, run, withTransaction, type SqlParam, type SqlRow, type SqlValue} from '../../db'
+import {sqliteAvailable, all, get, exec, run, withTransaction, type SqlParam, type SqlRow, type SqlValue} from '../../db'
 import type {ModelAlias} from '../../config'
 import type {UsageCounts} from './helper'
 
@@ -26,21 +26,21 @@ const MIGRATIONS: Array<(v: number) => void> = [
     (clientVersion) => {
         withTransaction(() => {
             createUsageTable()
-            run('CREATE INDEX IF NOT EXISTS usage_time ON usage (time)')
-            run(`PRAGMA user_version = ${clientVersion + 1}`)
+            exec('CREATE INDEX IF NOT EXISTS usage_time ON usage (time)')
+            exec(`PRAGMA user_version = ${clientVersion + 1}`)
         })
     },
     (clientVersion) => {
         // VACUUM cannot run inside a transaction; re-running on crash before stamping user_version is safe.
         console.log('usage db: migrating to incremental auto_vacuum (one-time VACUUM)')
-        run('PRAGMA auto_vacuum = INCREMENTAL')
-        run('VACUUM')
-        run(`PRAGMA user_version = ${clientVersion + 1}`)
+        exec('PRAGMA auto_vacuum = INCREMENTAL')
+        exec('VACUUM')
+        exec(`PRAGMA user_version = ${clientVersion + 1}`)
     },
 ]
 
 const createUsageTable = (): void => {
-    run(`CREATE TABLE IF NOT EXISTS usage (
+    exec(`CREATE TABLE IF NOT EXISTS usage (
         id INTEGER PRIMARY KEY,
         request_id TEXT NOT NULL,
         time INTEGER NOT NULL,
@@ -76,7 +76,7 @@ export function initUsage (): void {
     for (let v = version; v < SCHEMA_VERSION; v++) {
         MIGRATIONS[v]!(v)
     }
-    run('CREATE INDEX IF NOT EXISTS usage_time ON usage (time)')
+    exec('CREATE INDEX IF NOT EXISTS usage_time ON usage (time)')
     initialized = true
 }
 
@@ -530,7 +530,7 @@ export function applyModelAliases (alias: ModelAlias | undefined): number {
 function sweepAgedBodies (retentionDays: number): void {
     if (expireUsageBodies(retentionDays) === 0) return
     try {
-        run('PRAGMA incremental_vacuum')
+        exec('PRAGMA incremental_vacuum')
     } catch (e) {
         console.error('usage db incremental vacuum failed:', e instanceof Error ? e.message : String(e))
     }

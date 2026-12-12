@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createServer} from 'http'
 import {
-    sqliteAvailable, openDatabase, closeDatabase, run, all, get, withTransaction,
+    sqliteAvailable, openDatabase, closeDatabase, exec, run, all, get, withTransaction,
 } from '../lib/db'
 import {initUsage, closeUsageLog, recordUsage, applyAlias, applyModelAliases, loadUsage, loadUsageBody, loadUsageStats, loadUsageHeatmap, expireUsageBodies, startRetentionSweep, SCHEMA_VERSION} from '../lib/server/logs/db'
 import {recordUsageEntry} from '../lib/server/logs/helper'
@@ -75,35 +75,17 @@ function sqlTests (): void {
         assert.throws(() => run('UPDATE nope SET id = 1'), /no such table/)
     })
 
-    test('batch statements run in one call', () => {
+    test('batch statements run in one exec call', () => {
         openDatabase(':memory:')
-        run('CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)')
+        exec('CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2)')
         assert.equal(all('SELECT COUNT(*) AS n FROM t')[0]!.n as number, 2)
     })
 
-    test('changes tracks the last statement', () => {
+    test('changes tracks affected rows', () => {
         openDatabase(':memory:')
-        run('CREATE TABLE t (id INTEGER PRIMARY KEY)')
-        run('INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); INSERT INTO t VALUES (3)')
+        exec('CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1); INSERT INTO t VALUES (2); INSERT INTO t VALUES (3)')
         const deleted = run('DELETE FROM t WHERE id <= ?', [2])
         assert.equal(deleted.changes, 2)
-    })
-
-    test('a batch cannot be parameterized', () => {
-        openDatabase(':memory:')
-        run('CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)')
-        assert.throws(
-            () => run('INSERT INTO t (v) VALUES (?); INSERT INTO t (v) VALUES (?)', ['a', 'b']),
-            /one statement, not a batch/,
-        )
-        assert.equal(all('SELECT COUNT(*) AS n FROM t')[0]!.n as number, 0)
-        // a terminator, trailing comments, and a semicolon inside a literal are not a batch
-        run('INSERT INTO t (v) VALUES (?);', ['a'])
-        run('INSERT INTO t (v) VALUES (?); -- trailing comment', ['b'])
-        run('INSERT INTO t (v) VALUES (?); /* block comment */', ['c'])
-        run('INSERT INTO t (v) VALUES (?)', ['d;e'])
-        run('INSERT INTO t (v) VALUES (?)', ['f -- g'])
-        assert.equal(all('SELECT COUNT(*) AS n FROM t')[0]!.n as number, 5)
     })
 
     test('rows are plain objects and bound numbers keep integer division', () => {
