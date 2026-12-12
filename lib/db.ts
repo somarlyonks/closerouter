@@ -16,10 +16,8 @@ export interface RunResult {
 
 type BoundValue = string | number | null | Uint8Array
 
-const LAST_RESULT_QUERY = 'SELECT changes() AS changes, last_insert_rowid() AS rowid'
 const VERSION_QUERY = 'SELECT sqlite_version() AS version'
 const BUSY_TIMEOUT_MS = 5000
-const QUOTE_STARTS = '\'"`['
 
 let database: DatabaseSync | undefined
 let availability: boolean | undefined
@@ -60,37 +58,26 @@ export function closeDatabase (): void {
     open.close()
 }
 
-/**
- * Run one statement with bound parameters, or a ;-separated batch when it takes
- * none, and return `{changes, lastInsertRowid}` of the last statement. A batch
- * cannot be parameterized: SQLite prepares one statement per call, so binding
- * into a batch would silently run the first statement only.
- */
-export function run (sql: string, params: SqlParam[] = []): RunResult {
-    const db = requireDatabase()
-    if (params.length === 0) {
-        db.exec(sql)
-        const last = db.prepare(LAST_RESULT_QUERY).get()
-        return {
-            changes: typeof last?.changes === 'number' ? last.changes : 0,
-            lastInsertRowid: typeof last?.rowid === 'number' ? last.rowid : 0,
-        }
-    }
-    if (hasStatementAfter(sql)) throw new Error('sqlite: parameters bind to one statement, not a batch')
+/** Execute one or more `;`-separated SQL statements without parameters (DDL, PRAGMAs, transactions). */
+export function exec (sql: string): void {
+    requireDatabase().exec(sql)
+}
 
-    const result = db.prepare(sql).run(...params.map(bindValue))
+/** Run a single SQL statement with optional bound parameters and return `{changes, lastInsertRowid}`. */
+export function run (sql: string, params: SqlParam[] = []): RunResult {
+    const result = requireDatabase().prepare(sql).run(...params.map(bindValue))
     return {changes: Number(result.changes), lastInsertRowid: Number(result.lastInsertRowid)}
 }
 
 /** Run a synchronous action in an immediate transaction; nested transactions are unsupported. */
 export function withTransaction (action: () => void): void {
-    run('BEGIN IMMEDIATE')
+    exec('BEGIN IMMEDIATE')
     try {
         action()
-        run('COMMIT')
+        exec('COMMIT')
     } catch (e) {
         try {
-            run('ROLLBACK')
+            exec('ROLLBACK')
         } catch (rollbackError) {
             console.error('sqlite rollback failed:', rollbackError instanceof Error ? rollbackError.message : String(rollbackError))
         }
@@ -142,59 +129,4 @@ function bindValue (param: SqlParam): BoundValue {
 
 function toSqlRow (row: Record<string, unknown>): SqlRow {
     return {...row} as SqlRow
-}
-
-/** True when a statement follows the first `;`, outside string literals,
- *  quoted identifiers and comments - the shapes SQLite's own lexer skips. */
-function hasStatementAfter (sql: string): boolean {
-    let i = 0
-    let sawSemicolon = false
-    while (i < sql.length) {
-        const char = sql[i]
-        if (char === '-' && sql[i + 1] === '-') {
-            const lineEnd = sql.indexOf('\n', i)
-            i = lineEnd === -1 ? sql.length : lineEnd + 1
-            continue
-        }
-        if (char === '/' && sql[i + 1] === '*') {
-            const commentEnd = sql.indexOf('*/', i + 2)
-            i = commentEnd === -1 ? sql.length : commentEnd + 2
-            continue
-        }
-        if (sawSemicolon) {
-            if (!/\s/.test(char)) return true
-            i += 1
-            continue
-        }
-        if (char === ';') {
-            sawSemicolon = true
-            i += 1
-            continue
-        }
-        i = isQuoteStart(char) ? skipQuoted(sql, i) : i + 1
-    }
-    return false
-}
-
-function isQuoteStart (char: string): boolean {
-    return QUOTE_STARTS.includes(char)
-}
-
-function skipQuoted (sql: string, start: number): number {
-    const open = sql[start]
-    const close = open === '[' ? ']' : open
-    let i = start + 1
-    while (i < sql.length) {
-        if (sql[i] !== close) {
-            i += 1
-            continue
-        }
-        // a doubled closing quote escapes itself: 'it''s', "a""b", `a``b`
-        if (open !== '[' && sql[i + 1] === close) {
-            i += 2
-            continue
-        }
-        return i + 1
-    }
-    return sql.length
 }
