@@ -132,36 +132,11 @@ struct OverviewView: View {
 
     private var statCards: some View {
         HStack(spacing: 12) {
-            statCard("Requests", value: numberText(usage?.count ?? 0), icon: "arrow.left.arrow.right")
-            statCard("Input tokens", value: numberText(usage?.inTokens ?? 0), icon: "arrow.up.circle")
-            statCard("Cache rate", value: cacheRateText, icon: "percent")
-            statCard("Output tokens", value: numberText(usage?.outTokens ?? 0), icon: "arrow.down.circle")
+            StatCard(title: "Requests", value: Format.compact(usage?.count ?? 0), icon: "arrow.left.arrow.right")
+            StatCard(title: "Input tokens", value: Format.compact(usage?.inTokens ?? 0), icon: "arrow.up.circle")
+            StatCard(title: "Cache rate", value: Format.rate(usage?.cachedTokens ?? 0, of: usage?.inTokens ?? 0), icon: "percent")
+            StatCard(title: "Output tokens", value: Format.compact(usage?.outTokens ?? 0), icon: "arrow.down.circle")
         }
-    }
-
-    private func statCard(_ title: String, value: String, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Image(systemName: icon)
-                .foregroundStyle(.tint)
-            Text(value)
-                .font(.system(.title2, design: .rounded, weight: .semibold))
-                .monospacedDigit()
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 14)
-    }
-
-    private var cacheRateText: String {
-        guard let usage, usage.inTokens > 0 else { return "-" }
-        let rate = Double(usage.cachedTokens ?? 0) / Double(usage.inTokens)
-        return String(format: "%.2f", rate * 100)
-    }
-
-    private func numberText(_ n: Int) -> String {
-        n.formatted(.number.notation(.compactName))
     }
 
     // MARK: Providers

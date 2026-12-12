@@ -442,30 +442,14 @@ struct AnalyticsView: View {
 
     private func statCards(_ stats: APIClient.AnalyticsStats) -> some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12), count: 4), spacing: 12) {
-            statCard("Requests", value: compact(stats.count), icon: "arrow.left.arrow.right")
-            statCard("Error rate", value: rateText(stats.errorCount, of: stats.count), icon: "exclamationmark.triangle")
-            statCard("Avg TTFT", value: msText(stats.avgTtftMs), icon: "bolt")
-            statCard("Avg duration", value: msText(stats.avgDurationMs), icon: "timer")
-            statCard("Input tokens", value: compact(stats.inTokens), icon: "arrow.up.circle")
-            statCard("Cache rate", value: rateText(stats.cachedTokens, of: stats.inTokens), icon: "percent")
-            statCard("Output tokens", value: compact(stats.outTokens), icon: "arrow.down.circle")
+            StatCard(title: "Requests", value: Format.compact(stats.count), icon: "arrow.left.arrow.right")
+            StatCard(title: "Error rate", value: Format.rate(stats.errorCount, of: stats.count), icon: "exclamationmark.triangle")
+            StatCard(title: "Avg TTFT", value: Format.duration(stats.avgTtftMs), icon: "bolt")
+            StatCard(title: "Avg duration", value: Format.duration(stats.avgDurationMs), icon: "timer")
+            StatCard(title: "Input tokens", value: Format.compact(stats.inTokens), icon: "arrow.up.circle")
+            StatCard(title: "Cache rate", value: Format.rate(stats.cachedTokens, of: stats.inTokens), icon: "percent")
+            StatCard(title: "Output tokens", value: Format.compact(stats.outTokens), icon: "arrow.down.circle")
         }
-    }
-
-    private func statCard(_ title: String, value: String, icon: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Image(systemName: icon)
-                .foregroundStyle(.tint)
-            Text(value)
-                .font(.system(.title2, design: .rounded, weight: .semibold))
-                .monospacedDigit()
-                .lineLimit(1)
-            Text(title)
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.vertical, 14)
     }
 
     // MARK: Chart
@@ -698,7 +682,7 @@ struct AnalyticsView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 8)
-                    Text("\u{2191}\(compact(p.inTokens)) \u{2193}\(compact(p.outTokens))")
+                    Text("\u{2191}\(Format.compact(p.inTokens)) \u{2193}\(Format.compact(p.outTokens))")
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -710,7 +694,7 @@ struct AnalyticsView: View {
                     .font(.caption)
                     .fontWeight(.medium)
                 Spacer(minLength: 0)
-                Text("\u{2191}\(compact(totalIn)) \u{2193}\(compact(totalOut)) \u{00b7} \(count) req")
+                Text("\u{2191}\(Format.compact(totalIn)) \u{2193}\(Format.compact(totalOut)) \u{00b7} \(count) req")
                     .font(.caption)
                     .monospacedDigit()
             }
@@ -817,7 +801,7 @@ struct AnalyticsView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                Text("\(rateText(g.inTokens + g.outTokens, of: totalTokens)) · ↑\(compact(g.inTokens)) ↓\(compact(g.outTokens)) · \(g.count) req")
+                Text("\(Format.rate(g.inTokens + g.outTokens, of: totalTokens)) · ↑\(Format.compact(g.inTokens)) ↓\(Format.compact(g.outTokens)) · \(g.count) req")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .monospacedDigit()
@@ -837,22 +821,6 @@ struct AnalyticsView: View {
 
     private func groupProgress(_ g: APIClient.AnalyticsGroup, _ total: Int) -> Double {
         total > 0 ? Double(g.inTokens + g.outTokens) / Double(total) : 0
-    }
-
-    // MARK: Formatting helpers
-
-    private func compact(_ n: Int) -> String {
-        n.formatted(.number.notation(.compactName))
-    }
-
-    private func rateText(_ part: Int, of total: Int) -> String {
-        guard total > 0 else { return "-" }
-        return String(format: "%.1f%%", Double(part) / Double(total) * 100)
-    }
-
-    private func msText(_ ms: Int) -> String {
-        if ms >= 1000 { return String(format: "%.2fs", Double(ms) / 1000) }
-        return "\(ms) ms"
     }
 }
 

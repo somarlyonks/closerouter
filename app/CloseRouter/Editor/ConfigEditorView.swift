@@ -81,27 +81,13 @@ struct ConfigEditorView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
-            Text(serverStateLabel)
+            Text(server.state.footerLabel(port: server.port))
                 .foregroundStyle(.secondary)
                 .font(.caption)
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .frame(minHeight: 28)
-    }
-
-    private var serverStateLabel: String {
-        switch server.state {
-        case .running(let version):
-            let v = version.map { " · v\($0)" } ?? ""
-            return "server running\(v) on port \(server.port)"
-        case .stopped:
-            return "server stopped"
-        case .starting:
-            return "server starting…"
-        case .stopping:
-            return "server stopping…"
-        }
     }
 
     private func loadConfig() {

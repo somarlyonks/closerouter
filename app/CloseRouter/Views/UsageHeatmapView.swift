@@ -12,7 +12,7 @@ import SwiftUI
 /// reads the same geometry, so the tooltip always matches the block under the
 /// cursor - including the January/December edge columns.
 struct UsageHeatmapView: View {
-    let days: [APIClient.HeatmapDay]
+    let days: [APIClient.AnalyticsBucket]
     let from: Date
     let to: Date
 
@@ -274,7 +274,7 @@ private extension UsageHeatmapView {
                         .font(.caption)
                         .fontWeight(.medium)
                     if cell.inTokens > 0 || cell.outTokens > 0 {
-                        Text("\u{2191}\(compact(cell.inTokens)) \u{2193}\(compact(cell.outTokens))")
+                        Text("\u{2191}\(Format.compact(cell.inTokens)) \u{2193}\(Format.compact(cell.outTokens))")
                             .font(.caption)
                             .monospacedDigit()
                             .foregroundStyle(.secondary)
@@ -288,10 +288,6 @@ private extension UsageHeatmapView {
                     .shadow(color: .black.opacity(0.18), radius: 5, y: 2)
             )
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: .separatorColor)))
-        }
-
-        private func compact(_ n: Int) -> String {
-            n.formatted(.number.notation(.compactName))
         }
     }
 }

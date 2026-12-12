@@ -53,7 +53,7 @@ struct LogsView: View {
     // MARK: Table
 
     private var table: some View {
-        Table(viewModel.displayedGroups, selection: $selection) {
+        Table(viewModel.groups, selection: $selection) {
             TableColumn("Time") { row in
                 Text(Self.timeFormatter.string(from: row.time))
                     .monospacedDigit()
@@ -196,7 +196,7 @@ struct LogsView: View {
             .help("Older page")
             Divider()
                 .frame(height: 16)
-            Text(serverStateLabel)
+            Text(ServerManager.shared.state.footerLabel(port: ServerManager.shared.port))
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
@@ -220,21 +220,7 @@ struct LogsView: View {
 
     private var selectedRow: LogGroup? {
         guard let selection else { return nil }
-        return viewModel.displayedGroups.first { $0.id == selection }
-    }
-
-    private var serverStateLabel: String {
-        switch ServerManager.shared.state {
-        case .running(let version):
-            let v = version.map { " · v\($0)" } ?? ""
-            return "server running\(v) on port \(ServerManager.shared.port)"
-        case .stopped:
-            return "server stopped"
-        case .starting:
-            return "server starting…"
-        case .stopping:
-            return "server stopping…"
-        }
+        return viewModel.groups.first { $0.id == selection }
     }
 
     private func statusText(_ status: Int?) -> String {
@@ -249,19 +235,13 @@ struct LogsView: View {
     }
 
     private func msText(_ v: Int?) -> String {
-        guard let v else { return "-" }
-        if v >= 1000 { return String(format: "%.2fs", Double(v) / 1000) }
-        return "\(v) ms"
+        v.map(Format.duration) ?? "-"
     }
 
     private func tokensText(_ row: LogGroup) -> String {
         let input = row.inputTokens ?? 0
         let output = row.outputTokens ?? 0
         if input == 0 && output == 0 { return "-" }
-        return "\(compactTokens(input)) in · \(compactTokens(output)) out"
-    }
-
-    private func compactTokens(_ n: Int) -> String {
-        n.formatted(.number.notation(.compactName))
+        return "\(Format.compact(input)) in · \(Format.compact(output)) out"
     }
 }

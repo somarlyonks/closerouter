@@ -17,7 +17,7 @@ enum APIClientError: LocalizedError {
 /// Minimal HTTP client for the closerouter server's local API.
 enum APIClient {
     struct LogEntriesResponse: Decodable {
-        let entries: [LogHistory]
+        let entries: [LogGroup]
         let total: Int?
     }
 
@@ -104,18 +104,6 @@ enum APIClient {
         var id: String { "\(bucket)-\(model)" }
     }
 
-    /// Sparse per-calendar-day bucket for the year heatmap. Days with no
-    /// requests are absent from the server payload - the client treats a
-    /// missing day as zero when it expands the full year grid.
-    struct HeatmapDay: Decodable, Identifiable {
-        let bucket: Int64
-        var id: Int64 { bucket }
-        let count: Int
-        let inTokens: Int
-        let outTokens: Int
-        let cachedTokens: Int
-    }
-
     struct AnalyticsStats: Decodable {
         let count: Int
         let inTokens: Int
@@ -133,8 +121,8 @@ enum APIClient {
         var providerModels: [ProviderModel] { _providerModels ?? [] }
         private let _providerModels: [ProviderModel]?
         /// Present only when the server supports /usage ?heatmap=1.
-        var heatmap: [HeatmapDay] { _heatmap ?? [] }
-        private let _heatmap: [HeatmapDay]?
+        var heatmap: [AnalyticsBucket] { _heatmap ?? [] }
+        private let _heatmap: [AnalyticsBucket]?
 
         enum CodingKeys: String, CodingKey {
             case count, inTokens, outTokens, cachedTokens, avgDurationMs, avgTtftMs, errorCount
@@ -155,23 +143,18 @@ enum APIClient {
     /// reported.
     @discardableResult
     static func putConfig(_ raw: String, port: Int, key: String) async throws -> [String] {
-        var req = URLRequest(url: url(port: port, path: "config"))
-        req.httpMethod = "PUT"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.httpBody = Data(raw.utf8)
-        req.timeoutInterval = 10
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIClientError.badResponse }
-        guard http.statusCode == 200 else {
-            let message = extractError(data) ?? "Server rejected the config (HTTP \(http.statusCode))"
-            throw APIClientError.server(status: http.statusCode, message: message)
-        }
-        return try JSONDecoder().decode(ConfigUpdateDocument.self, from: data).restartRequired ?? []
+        let doc: ConfigUpdateDocument = try await send(
+            method: "PUT",
+            path: "config",
+            body: Data(raw.utf8),
+            port: port,
+            key: key,
+            errorPrefix: "Server rejected the config"
+        )
+        return doc.restartRequired ?? []
     }
 
     static func getLogEntries(port: Int, key: String, limit: Int, offset: Int, search: String?) async throws -> LogPage {
-        var components = URLComponents(url: url(port: port, path: "logs"), resolvingAgainstBaseURL: false)!
         var items = [
             URLQueryItem(name: "limit", value: String(limit)),
             URLQueryItem(name: "offset", value: String(offset)),
@@ -179,75 +162,68 @@ enum APIClient {
         if let search, !search.isEmpty {
             items.append(URLQueryItem(name: "q", value: search))
         }
-        components.queryItems = items
-        var req = URLRequest(url: components.url!)
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = 10
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIClientError.badResponse }
-        guard http.statusCode == 200 else {
-            throw APIClientError.server(status: http.statusCode, message: extractError(data) ?? "Failed to load logs (HTTP \(http.statusCode))")
-        }
-        let payload = try JSONDecoder().decode(LogEntriesResponse.self, from: data)
-        let groups = payload.entries.map(LogGroup.init(history:))
-        return LogPage(groups: groups, total: payload.total ?? groups.count)
+        let payload: LogEntriesResponse = try await send(
+            path: "logs",
+            queryItems: items,
+            port: port,
+            key: key,
+            errorPrefix: "Failed to load logs"
+        )
+        return LogPage(groups: payload.entries, total: payload.total ?? payload.entries.count)
     }
 
     static func getLogDetail(port: Int, key: String, id: Int) async throws -> LogBodyDetail {
-        var req = URLRequest(url: url(port: port, path: "logs/\(id)"))
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = 10
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIClientError.badResponse }
-        guard http.statusCode == 200 else {
-            throw APIClientError.server(status: http.statusCode, message: extractError(data) ?? "Failed to load log body (HTTP \(http.statusCode))")
-        }
-        return try JSONDecoder().decode(LogBodyDetail.self, from: data)
+        try await send(path: "logs/\(id)", port: port, key: key, errorPrefix: "Failed to load log body")
     }
 
     static func getUsage(port: Int, key: String) async throws -> UsageTotals {
-        try await getJSON(path: "usage", port: port, key: key)
+        try await send(path: "usage", port: port, key: key)
     }
 
     /// GET /usage with analytics filters as query params (from/to as Date, optional provider/model).
     static func getAnalytics(port: Int, key: String, from: Date?, to: Date?, provider: String?, model: String?) async throws -> AnalyticsStats {
-        var components = URLComponents(url: url(port: port, path: "usage"), resolvingAgainstBaseURL: false)!
         var items: [URLQueryItem] = []
         if let from { items.append(URLQueryItem(name: "from", value: String(Int64(from.timeIntervalSince1970 * 1000)))) }
         if let to { items.append(URLQueryItem(name: "to", value: String(Int64(to.timeIntervalSince1970 * 1000)))) }
         if let provider { items.append(URLQueryItem(name: "provider", value: provider)) }
         if let model { items.append(URLQueryItem(name: "model", value: model)) }
-        // Always request the sparse daily heatmap buckets; the payload is tiny
-        // outside a year and the year view is the only one that renders them.
         items.append(URLQueryItem(name: "heatmap", value: "1"))
-        if !items.isEmpty { components.queryItems = items }
-        var req = URLRequest(url: components.url!)
-        req.setValue("application/json", forHTTPHeaderField: "Accept")
-        req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
-        req.timeoutInterval = 10
-        let (data, response) = try await URLSession.shared.data(for: req)
-        guard let http = response as? HTTPURLResponse else { throw APIClientError.badResponse }
-        guard http.statusCode == 200 else {
-            throw APIClientError.server(status: http.statusCode, message: extractError(data) ?? "Failed to load analytics (HTTP \(http.statusCode))")
-        }
-        return try JSONDecoder().decode(AnalyticsStats.self, from: data)
+        return try await send(path: "usage", queryItems: items, port: port, key: key, errorPrefix: "Failed to load analytics")
     }
 
     static func getConfig(port: Int, key: String) async throws -> ConfigInfo {
-        try await getJSON(path: "config", port: port, key: key)
+        try await send(path: "config", port: port, key: key)
     }
 
-    private static func getJSON<T: Decodable>(path: String, port: Int, key: String) async throws -> T {
-        var req = URLRequest(url: url(port: port, path: path))
+    private static func send<T: Decodable>(
+        method: String = "GET",
+        path: String,
+        queryItems: [URLQueryItem] = [],
+        body: Data? = nil,
+        port: Int,
+        key: String,
+        errorPrefix: String = "Request failed"
+    ) async throws -> T {
+        var requestURL = url(port: port, path: path)
+        if !queryItems.isEmpty {
+            var components = URLComponents(url: requestURL, resolvingAgainstBaseURL: false)!
+            components.queryItems = queryItems
+            requestURL = components.url!
+        }
+        var req = URLRequest(url: requestURL)
+        req.httpMethod = method
         req.setValue("application/json", forHTTPHeaderField: "Accept")
         req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = body
+        }
         req.timeoutInterval = 10
         let (data, response) = try await URLSession.shared.data(for: req)
         guard let http = response as? HTTPURLResponse else { throw APIClientError.badResponse }
         guard http.statusCode == 200 else {
-            throw APIClientError.server(status: http.statusCode, message: extractError(data) ?? "Request failed (HTTP \(http.statusCode))")
+            let message = extractError(data) ?? "\(errorPrefix) (HTTP \(http.statusCode))"
+            throw APIClientError.server(status: http.statusCode, message: message)
         }
         return try JSONDecoder().decode(T.self, from: data)
     }
