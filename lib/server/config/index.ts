@@ -114,8 +114,7 @@ export const handleConfig = router(
                 for (const change of changes) console.log(change.message)
 
                 sendConfigResponse(res, {...stripConfigApiKey(config), restartRequired: changes.map(change => change.field)})
-            })
-            ctx.req.on('error', (err: Error) => {
+            }, (err: Error) => {
                 if (!res.headersSent) respondError(res, 400, 'client_error', `Failed to read request: ${err.message}`)
             })
         },
