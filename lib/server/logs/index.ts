@@ -1,6 +1,7 @@
 import type {IncomingMessage, ServerResponse} from 'http'
 import {randomUUIDv7} from 'crypto'
 import {router, needsAuth, withMethod, path, handleHTML, handleBadRequest, readRequestBody, readBoundedBody, respondError, type RequestContext} from '../../router'
+import {parseQueryInt} from '../helper'
 import {MAX_BODY, applySSEFrame, applyUsageObject, forwardToRemoteDb, parseUsageEntry, recordUsageEntry, safeLog} from './helper'
 import type {UsageCounts} from './helper'
 import {applyAlias, loadUsage, loadUsageBody, recordUsage, type UsageEntry, type UsageLogQuery} from './db'
@@ -84,14 +85,9 @@ function sendJSON (res: ServerResponse, status: number, payload: unknown): void 
 }
 
 function parseLogSearchParams (url: URL): UsageLogQuery {
-    const num = (name: string): number | undefined => {
-        const v = url.searchParams.get(name)
-        return v !== null && /^\d+$/.test(v) ? Number(v) : undefined
-    }
-
     return {
-        limit: num('limit'),
-        offset: num('offset'),
+        limit: parseQueryInt(url, 'limit'),
+        offset: parseQueryInt(url, 'offset'),
         search: url.searchParams.get('q') ?? undefined,
     }
 }

@@ -108,6 +108,12 @@ export function applyCors (res: ServerResponse): void {
     res.setHeader('access-control-expose-headers', '*')
 }
 
+/** Parse a non-negative integer query parameter, or undefined when absent/malformed. */
+export function parseQueryInt (url: URL, name: string): number | undefined {
+    const value = url.searchParams.get(name)
+    return value !== null && /^\d+$/.test(value) ? Number(value) : undefined
+}
+
 export interface HttpTarget {
     isHttps: boolean
     hostname: string
