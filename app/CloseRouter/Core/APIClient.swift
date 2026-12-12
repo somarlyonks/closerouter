@@ -69,20 +69,6 @@ enum APIClient {
         }
     }
 
-    struct ModelsResponse: Decodable {
-        let data: [ModelInfo]
-    }
-
-    struct ModelInfo: Decodable, Identifiable {
-        let id: String
-        let ownedBy: String?
-
-        enum CodingKeys: String, CodingKey {
-            case id
-            case ownedBy = "owned_by"
-        }
-    }
-
     // MARK: Analytics DTOs
 
     struct AnalyticsBucket: Decodable, Identifiable {
@@ -251,11 +237,6 @@ enum APIClient {
 
     static func getConfig(port: Int, key: String) async throws -> ConfigInfo {
         try await getJSON(path: "config", port: port, key: key)
-    }
-
-    static func getModels(port: Int, key: String) async throws -> [ModelInfo] {
-        let payload: ModelsResponse = try await getJSON(path: "v1/models", port: port, key: key)
-        return payload.data
     }
 
     private static func getJSON<T: Decodable>(path: String, port: Int, key: String) async throws -> T {

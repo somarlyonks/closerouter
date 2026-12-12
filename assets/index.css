@@ -30,8 +30,7 @@ body {
     font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
 }
 
-body>header,
-body>footer {
+body>header {
     padding: 8px 12px;
     background-color: var(--color-background);
     width: 100%;
@@ -69,40 +68,6 @@ body>main {
     margin-block-start: 48px;
     flex: 1;
     min-height: calc(100vh - 48px);
-}
-
-body>footer {
-    padding-block: 4ex;
-    color: var(--color-foreground-secondary);
-
-    & .responsive-wrapper {
-        display: flex;
-    }
-
-    & aside {
-        margin-inline-end: auto;
-        display: flex;
-        flex-direction: column;
-        gap: 1ch;
-    }
-
-    & nav {
-        display: flex;
-        flex-direction: column;
-        align-items: flex-end;
-        gap: 4px;
-    }
-
-    & a {
-        color: currentColor;
-        text-decoration: none;
-
-        &:hover,
-        &:focus {
-            color: var(--color-foreground);
-            text-decoration: underline;
-        }
-    }
 }
 
 svg {
@@ -311,8 +276,7 @@ dialog {
             border-color: transparent;
         }
 
-        &:has(+ .content) .title,
-        &:has(+ .footer) .title {
+        &:has(+ .content) .title {
             font-style: normal;
             font-weight: 700;
             font-size: 16px;
@@ -333,16 +297,6 @@ dialog {
         min-width: auto;
         margin: 0;
         padding: 0;
-    }
-
-    &:has(.header .icon) .content {
-        padding-left: calc(24px + 8px);
-    }
-
-    & .footer {
-        display: flex;
-        justify-content: flex-end;
-        gap: 8px;
     }
 }
 

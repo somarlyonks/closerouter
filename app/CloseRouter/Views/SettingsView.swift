@@ -11,7 +11,6 @@ struct SettingsView: View {
     @ObservedObject private var server = ServerManager.shared
     @ObservedObject private var updateChecker = UpdateChecker.shared
     @EnvironmentObject private var appState: AppState
-    @State private var loginItemStatus = SMAppService.mainApp.status
     @State private var loginItemError: String?
     @State private var keyCopied = false
 
@@ -33,7 +32,7 @@ struct SettingsView: View {
                     .help("Notifications for server start and unexpected stops.")
                 Toggle("Hide Dock icon", isOn: $hideDockIcon)
                     .onChange(of: hideDockIcon) { _, hidden in
-                        (NSApp.delegate as? AppDelegate)?.setDockIconHidden(hidden)
+                        AppDelegate.shared?.setDockIconHidden(hidden)
                     }
                     .help("Runs without a Dock icon; the app stays in the menu bar and the server keeps running.")
             }
@@ -161,7 +160,6 @@ struct SettingsView: View {
                 ? "Couldn't register login item: \(error.localizedDescription)"
                 : "Couldn't unregister login item: \(error.localizedDescription)"
         }
-        loginItemStatus = SMAppService.mainApp.status
     }
 
     private func copyKey() {

@@ -67,7 +67,6 @@
                 }
 
                 & .detail-tokens,
-                & .detail-headers,
                 & .detail-body {
                     margin: 4px 0 0 0;
                     font-size: smaller;
@@ -133,7 +132,8 @@
             const totalsEl = document.getElementById('totals')
             if (!totalsEl) return
 
-            totalsEl.title = `${totals.count} requests / ${totals.in.toLocaleString()} tokens in (${(totals.cached / totals.in * 100).toFixed(2)}% cached) / ${totals.out.toLocaleString()} tokens out`
+            const cacheRate = totals.in > 0 ? (totals.cached / totals.in * 100).toFixed(2) : '0.00'
+            totalsEl.title = `${totals.count} requests / ${totals.in.toLocaleString()} tokens in (${cacheRate}% cached) / ${totals.out.toLocaleString()} tokens out`
 
             flipNumber('in')
             flipNumber('out')
@@ -183,13 +183,7 @@
         }
 
         function buildDetails(entry) {
-            return [
-                buildTokenDetail(entry),
-                buildHeaders(entry.requestHeaders, 'request'),
-                buildHeaders(entry.responseHeaders, 'response'),
-                buildBody(entry.requestBody, 'request'),
-                buildBody(entry.responseBody, 'response'),
-            ]
+            return [buildTokenDetail(entry)]
 
             function buildTokenDetail(entry) {
                 if (entry.inputTokens === undefined && entry.outputTokens === undefined) return null
@@ -214,26 +208,6 @@
                 }
 
                 return createElement('div', {className: 'detail-tokens'}, ...parts)
-            }
-
-            function buildHeaders(headers, side) {
-                if (!headers || !Object.keys(headers).length) return null
-                return createElement('div', {className: 'detail-headers ' + side, textContent: formatHeaders(headers)})
-
-                function formatHeaders(h) {
-                    const secretFields = ['authorization', 'cookie', 'set-cookie']
-                    let out = ''
-                    for (const key of Object.keys(h)) {
-                        const value = secretFields.includes(key) ? '******************' : h[key]
-                        out += `${key}: ${value}\n`
-                    }
-                    return out
-                }
-            }
-
-            function buildBody(body, side) {
-                if (!body) return null
-                return createElement('pre', {className: 'detail-body ' + side, textContent: prettyBody(body)})
             }
         }
 
@@ -326,11 +300,6 @@
                 renderTotals()
                 refreshBtn.disabled = false
             })
-
-            function renderHistory(entry) {
-                appendRequest(entry)
-                appendResponse(entry)
-            }
         }
 
         async function start() {
