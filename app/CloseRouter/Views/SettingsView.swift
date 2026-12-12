@@ -2,11 +2,11 @@ import ServiceManagement
 import SwiftUI
 
 struct SettingsView: View {
-    @AppStorage("launchAtLogin") private var launchAtLogin = false
-    @AppStorage("startServerOnLaunch") private var startServerOnLaunch = false
-    @AppStorage("notificationsEnabled") private var notificationsEnabled = true
-    @AppStorage("hideDockIcon") private var hideDockIcon = false
-    @AppStorage("checkForUpdatesAutomatically") private var checkForUpdatesAutomatically = true
+    @AppStorage(Preferences.Key.launchAtLogin) private var launchAtLogin = false
+    @AppStorage(Preferences.Key.startServerOnLaunch) private var startServerOnLaunch = false
+    @AppStorage(Preferences.Key.notificationsEnabled) private var notificationsEnabled = true
+    @AppStorage(Preferences.Key.hideDockIcon) private var hideDockIcon = false
+    @AppStorage(Preferences.Key.checkForUpdatesAutomatically) private var checkForUpdatesAutomatically = true
 
     @ObservedObject private var server = ServerManager.shared
     @ObservedObject private var updateChecker = UpdateChecker.shared
@@ -39,7 +39,7 @@ struct SettingsView: View {
 
             Section("Server") {
                 LabeledContent("Status") {
-                    Text(statusLabel).foregroundStyle(statusColor)
+                    Text(server.state.titleLabel(port: server.port)).foregroundStyle(statusColor)
                 }
                 LabeledContent("Port", value: "\(server.port)")
                 LabeledContent("Key") {
@@ -98,20 +98,6 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding()
-    }
-
-    private var statusLabel: String {
-        switch server.state {
-        case .running(let version):
-            let v = version.map { " · v\($0)" } ?? ""
-            return "Running\(v) on port \(server.port)"
-        case .stopped:
-            return "Stopped"
-        case .starting:
-            return "Starting…"
-        case .stopping:
-            return "Stopping…"
-        }
     }
 
     private var statusColor: Color {

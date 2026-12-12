@@ -72,26 +72,9 @@ final class StatusBarController: NSObject {
     }
 
     private func updateMenu(for state: ServerManager.State) {
-        statusMenuItem?.title = Self.statusTitle(for: state)
+        statusMenuItem?.title = state.titleLabel(port: ServerManager.shared.port)
         toggleItem?.title = state.isRunning ? "Stop Server" : "Start Server"
         toggleItem?.isEnabled = !state.isTransitioning
-    }
-
-    private static func statusTitle(for state: ServerManager.State) -> String {
-        switch state {
-        case .stopped:
-            return "Stopped"
-        case .starting:
-            return "Starting…"
-        case .running(let version):
-            let port = ServerManager.shared.port
-            if let version {
-                return "Running · v\(version) · port \(port)"
-            }
-            return "Running · port \(port)"
-        case .stopping:
-            return "Stopping…"
-        }
     }
 
     @objc private func toggleServer() {
