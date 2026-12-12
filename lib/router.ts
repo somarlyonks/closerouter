@@ -209,11 +209,46 @@ export function handleHTML (html: string): RequestHandler {
 export function readRequestBody (ctx: RequestContext): Promise<string> {
     const existing = ctx.body
     if (existing !== undefined) return existing
-    const chunks: Buffer[] = []
-    const pending = new Promise<string>((resolve) => {
-        ctx.req.on('data', (chunk: Buffer) => chunks.push(chunk))
-        ctx.req.on('end', () => resolve(Buffer.concat(chunks).toString('utf-8')))
-    })
+    const pending = collectStreamBody(ctx.req) as Promise<string>
     ctx.body = pending
     return pending
+}
+
+/** Read a request body up to `maxBytes`, pausing early and returning undefined if exceeded. */
+export function readBoundedBody (req: IncomingMessage, maxBytes: number): Promise<string | undefined> {
+    return collectStreamBody(req, maxBytes)
+}
+
+function collectStreamBody (req: IncomingMessage, maxBytes?: number): Promise<string | undefined> {
+    return new Promise((resolve, reject) => {
+        const chunks: Buffer[] = []
+        let size = 0
+        let settled = false
+
+        function finish (value: string | undefined): void {
+            if (settled) return
+            settled = true
+            resolve(value)
+        }
+
+        req.on('data', (chunk: Buffer) => {
+            if (settled) return
+            if (maxBytes !== undefined) {
+                size += chunk.length
+                if (size > maxBytes) {
+                    chunks.length = 0
+                    req.pause()
+                    finish(undefined)
+                    return
+                }
+            }
+            chunks.push(chunk)
+        })
+        req.on('end', () => finish(Buffer.concat(chunks).toString('utf-8')))
+        req.on('error', (err: Error) => {
+            if (settled) return
+            settled = true
+            reject(err)
+        })
+    })
 }

@@ -4,7 +4,7 @@ import {ClientRequest, IncomingMessage, ServerResponse} from 'http'
 import {appendResponseBody, feedStreamUsage, logResponse, safeLog} from './server/logs/helper'
 import type {ResponseLog, UsageCounts} from './server/logs/helper'
 import {errorBody, readRequestBody, respondError, type RequestContext} from './router'
-import {resolveTarget, type UpstreamTracker} from './server/helper'
+import {resolveTarget, type HttpTarget, type UpstreamTracker} from './server/helper'
 import type {ProviderConfig} from './config'
 
 const HOP_BY_HOP = [
@@ -235,6 +235,86 @@ export function isStalePooledSocketFailure (err: Error, req: ClientRequest, rece
     return code !== undefined && STALE_SOCKET_CODES.has(code)
 }
 
+interface UpstreamAttemptHandlers {
+    target: HttpTarget
+    method: string
+    headers: Record<string, string>
+    payload?: string
+    upstream?: UpstreamTracker
+    idleTimeoutMs: number
+    retryLogLabel: string
+    onAttempt?: (req: ClientRequest) => void
+    isCancelled?: () => boolean
+    onResponse: (res: IncomingMessage, settleUpstream: () => void) => void
+    onTimeout: (message: string, settleUpstream: () => void) => void
+    onError: (err: Error, settleUpstream: () => void) => void
+}
+
+/** Issue an upstream HTTP request with shutdown tracking, idle timeout, and a
+ *  single fresh-socket retry on stale pooled sockets. */
+function sendUpstreamRequest (opts: UpstreamAttemptHandlers): void {
+    const {target, method, headers, payload, upstream, idleTimeoutMs, retryLogLabel} = opts
+    let retriedStaleSocket = false
+
+    function attempt (freshSocket: boolean): void {
+        const req = backendRequest(target.isHttps, target.hostname, target.port, target.path, method, headers, freshSocket)
+        opts.onAttempt?.(req)
+        let aborted = false
+        let timedOut = false
+        let receivedResponse = false
+        let released = false
+        const tracked = upstream?.track(() => {
+            aborted = true
+            req.destroy()
+        })
+        const settleUpstream = (): void => {
+            if (released) return
+            released = true
+            tracked?.()
+        }
+
+        armUpstreamIdleTimeout(req, idleTimeoutMs, (message) => {
+            timedOut = true
+            opts.onTimeout(message, settleUpstream)
+            req.destroy()
+        })
+        req.on('response', (res) => {
+            receivedResponse = true
+            opts.onResponse(res, settleUpstream)
+        })
+        req.on('error', (err: Error) => {
+            if (timedOut || opts.isCancelled?.()) {
+                settleUpstream()
+                return
+            }
+            if (!aborted && !retriedStaleSocket && isStalePooledSocketFailure(err, req, receivedResponse)) {
+                retriedStaleSocket = true
+                console.error(`Retrying ${retryLogLabel} after a stale pooled socket:`, err.message)
+                // Track the retry before settling this attempt so upstream.whenIdle
+                // never sees an empty set between attempts.
+                try {
+                    attempt(true)
+                } finally {
+                    settleUpstream()
+                }
+                return
+            }
+            settleUpstream()
+            opts.onError(err, settleUpstream)
+        })
+        // 'close' covers a destroy before 'response' that emits no 'error';
+        // once a response arrives, the response stream owns settlement.
+        req.on('close', () => {
+            if (!receivedResponse) settleUpstream()
+        })
+
+        if (payload !== undefined) req.write(payload)
+        req.end()
+    }
+
+    attempt(false)
+}
+
 export function proxyRequest (
     ctx: RequestContext,
     clientRes: ServerResponse,
@@ -246,8 +326,7 @@ export function proxyRequest (
 ): void {
     const clientReq = ctx.req
     const responseLog = ctx.responseLog
-    const upstream = ctx.env.upstream
-    const {isHttps, hostname, port, path: urlPath} = resolveTarget(baseUrl, path)
+    const target = resolveTarget(baseUrl, path)
     const method = clientReq.method || 'POST'
     const client = createClientState(clientRes)
 
@@ -260,9 +339,9 @@ export function proxyRequest (
         headers['authorization'] = `Bearer ${apiKey}`
         headers['content-length'] = Buffer.byteLength(payload).toString()
 
-        let retriedStaleSocket = false
         let clientDropped = false
         let activeRequest: ClientRequest | undefined
+        let responseContentType: string | undefined
 
         // A dropped client socket must not keep pulling from the backend:
         // cancel whichever upstream attempt is in flight, whether or not the
@@ -270,72 +349,36 @@ export function proxyRequest (
         clientRes.on('close', () => {
             if (client.ended) return
             clientDropped = true
-            if (activeRequest !== undefined) activeRequest.destroy()
+            activeRequest?.destroy()
         })
 
-        function attempt (freshSocket: boolean): void {
-            const backendReq = backendRequest(isHttps, hostname, port, urlPath, method, headers, freshSocket)
-            activeRequest = backendReq
-            let aborted = false
-            let timedOut = false
-            let receivedResponse = false
-            let responseContentType: string | undefined
-            const abortAttempt = (): void => {
-                aborted = true
-                backendReq.destroy()
-            }
-            const tracked = upstream !== undefined ? upstream.track(abortAttempt) : undefined
-            const settleUpstream = (): void => {
-                if (tracked !== undefined) tracked()
-            }
-            armUpstreamIdleTimeout(backendReq, idleTimeoutMs, (message) => {
-                timedOut = true
-                handleUpstreamTimeout(message, client, responseLog, responseContentType)
-                backendReq.destroy()
-            })
-            backendReq.on('response', (backendRes) => {
-                receivedResponse = true
+        sendUpstreamRequest({
+            target,
+            method,
+            headers,
+            payload,
+            upstream: ctx.env.upstream,
+            idleTimeoutMs,
+            retryLogLabel: 'upstream request',
+            onAttempt (req) {
+                activeRequest = req
+                responseContentType = undefined
+            },
+            isCancelled: () => clientDropped,
+            onResponse (backendRes, settleUpstream) {
                 responseContentType = firstHeader(backendRes.headers['content-type'])
                 forwardResponse(backendRes, client, responseLog, settleUpstream)
-            })
-
-            backendReq.on('error', (err: Error) => {
-                // Destroying the request after a client drop can surface the torn
-                // -down socket as ECONNRESET; that is expected, not a backend
-                // failure, so it must not be logged or answered as a 502.
-                if (clientDropped || timedOut) {
-                    settleUpstream()
-                    return
-                }
-                if (!aborted && !retriedStaleSocket && isStalePooledSocketFailure(err, backendReq, receivedResponse)) {
-                    retriedStaleSocket = true
-                    console.error('Retrying upstream request after a stale pooled socket:', err.message)
-                    // Track the retry before settling this attempt so upstream.whenIdle
-                    // never sees an empty set between attempts.
-                    try {
-                        attempt(true)
-                    } finally {
-                        settleUpstream()
-                    }
-                    return
-                }
-                settleUpstream()
+            },
+            onTimeout (message) {
+                handleUpstreamTimeout(message, client, responseLog, responseContentType)
+            },
+            onError (err) {
                 handleBackendError(err, client, responseLog)
-            })
-            // 'close' fires after the response completes and on a destroy that
-            // emits no 'error', so settling here keeps a tracked request from
-            // leaking even when the error path is skipped.
-            backendReq.on('close', settleUpstream)
-
-            backendReq.write(payload)
-            backendReq.end()
-        }
-
-        attempt(false)
+            },
+        })
     }
 
-    readRequestBody(ctx).then(sendToBackend)
-    clientReq.on('error', (err: Error) => {
+    readRequestBody(ctx).then(sendToBackend, (err: Error) => {
         console.error('Client request error:', err)
         if (!client.res.headersSent) {
             const body = errorBody({
@@ -356,67 +399,46 @@ export function proxyGetRequest (
     upstream?: UpstreamTracker,
     idleTimeoutMs: number = UPSTREAM_IDLE_TIMEOUT_MS,
 ): Promise<{statusCode: number, body: string}> {
-    const {isHttps, hostname, port, path: urlPath} = resolveTarget(baseUrl, path)
+    const target = resolveTarget(baseUrl, path)
     const headers: Record<string, string> = {Authorization: `Bearer ${apiKey}`}
 
     return new Promise((resolve, reject) => {
-        let retriedStaleSocket = false
+        let settled = false
+        const finish = (settleUpstream: () => void, err: Error | undefined, result?: {statusCode: number, body: string}): void => {
+            if (settled) return
+            settled = true
+            settleUpstream()
+            if (err !== undefined) reject(err)
+            else resolve(result!)
+        }
 
-        function attempt (freshSocket: boolean): void {
-            const req = backendRequest(isHttps, hostname, port, urlPath, 'GET', headers, freshSocket)
-            let aborted = false
-            let receivedResponse = false
-            const abortAttempt = (): void => {
-                aborted = true
-                req.destroy()
-            }
-            const tracked = upstream !== undefined ? upstream.track(abortAttempt) : undefined
-            const chunks: Buffer[] = []
-            let settled = false
-            // One settle path per attempt: resolving twice is harmless, but a
-            // single guard keeps the tracker release exactly-once whatever order
-            // 'end', 'error' and 'close' arrive in.
-            const settle = (err: Error | undefined, statusCode?: number): void => {
-                if (settled) return
-                settled = true
-                if (tracked !== undefined) tracked()
-                if (err !== undefined) reject(err)
-                else resolve({statusCode: statusCode ?? 500, body: Buffer.concat(chunks).toString('utf-8')})
-            }
-            armUpstreamIdleTimeout(req, idleTimeoutMs, (message) => {
-                settle(new Error(message))
-                req.destroy()
-            })
-            req.on('response', (res) => {
-                receivedResponse = true
+        sendUpstreamRequest({
+            target,
+            method: 'GET',
+            headers,
+            upstream,
+            idleTimeoutMs,
+            retryLogLabel: 'upstream GET',
+            onResponse (res, settleUpstream) {
+                const chunks: Buffer[] = []
                 res.on('data', (chunk: Buffer) => chunks.push(chunk))
-                res.on('end', () => settle(undefined, res.statusCode ?? 500))
-                res.on('error', (err: Error) => settle(err))
+                res.on('end', () => finish(settleUpstream, undefined, {
+                    statusCode: res.statusCode ?? 500,
+                    body: Buffer.concat(chunks).toString('utf-8'),
+                }))
+                res.on('error', (err: Error) => finish(settleUpstream, err))
                 // A response aborted mid-body can emit 'close' without 'end' or
                 // 'error'; failing the pending promise there keeps model-list
                 // fetches from hanging shutdown.
-                res.on('close', () => settle(new Error('upstream response closed before completion')))
-            })
-            req.on('error', (err: Error) => {
-                if (!settled && !aborted && !retriedStaleSocket && isStalePooledSocketFailure(err, req, receivedResponse)) {
-                    retriedStaleSocket = true
-                    settled = true
-                    console.error('Retrying upstream GET after a stale pooled socket:', err.message)
-                    // Track the retry before settling this attempt so upstream.whenIdle
-                    // never sees an empty set between attempts.
-                    try {
-                        attempt(true)
-                    } finally {
-                        if (tracked !== undefined) tracked()
-                    }
-                    return
-                }
-                settle(err)
-            })
-            req.end()
-        }
-
-        attempt(false)
+                res.on('close', () => finish(settleUpstream, new Error('upstream response closed before completion')))
+            },
+            onTimeout (message, settleUpstream) {
+                finish(settleUpstream, new Error(message))
+            },
+            onError (err, settleUpstream) {
+                finish(settleUpstream, err)
+            },
+        })
     })
 }
 
@@ -463,9 +485,7 @@ export function proxyModelRequest (
         }
 
         proxyRequest(ctx, res, provider.base_url, provider.api_key, endpoint, () => JSON.stringify({...body, model: realModel}))
-    })
-
-    ctx.req.on('error', (err) => {
+    }, (err: Error) => {
         console.error('Error reading request body:', err)
         if (!res.headersSent) respondError(res, 400, 'client_error', `Failed to read request: ${err.message}`)
     })

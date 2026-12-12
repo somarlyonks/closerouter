@@ -1,6 +1,6 @@
 import type {IncomingMessage, ServerResponse} from 'http'
 import {randomUUIDv7} from 'crypto'
-import {router, needsAuth, withMethod, path, handleHTML, handleBadRequest, readRequestBody, respondError, type RequestContext} from '../../router'
+import {router, needsAuth, withMethod, path, handleHTML, handleBadRequest, readRequestBody, readBoundedBody, respondError, type RequestContext} from '../../router'
 import {MAX_BODY, applySSEFrame, applyUsageObject, forwardToRemoteDb, parseUsageEntry, recordUsageEntry, safeLog} from './helper'
 import type {UsageCounts} from './helper'
 import {applyAlias, loadUsage, loadUsageBody, recordUsage, type UsageEntry, type UsageLogQuery} from './db'
@@ -75,37 +75,6 @@ function rejectOversizedEntry (req: IncomingMessage, res: ServerResponse): void 
     res.once('finish', () => req.destroy())
 }
 
-function readBoundedBody (req: IncomingMessage, maxBytes: number): Promise<string | undefined> {
-    return new Promise((resolve, reject) => {
-        const chunks: Buffer[] = []
-        let size = 0
-        let settled = false
-
-        function finish (value: string | undefined): void {
-            if (settled) return
-            settled = true
-            resolve(value)
-        }
-
-        req.on('data', (chunk: Buffer) => {
-            if (settled) return
-            size += chunk.length
-            if (size > maxBytes) {
-                chunks.length = 0
-                req.pause()
-                return finish(undefined)
-            }
-            chunks.push(chunk)
-        })
-        req.on('end', () => finish(Buffer.concat(chunks).toString('utf-8')))
-        req.on('error', (e: Error) => {
-            if (settled) return
-            settled = true
-            reject(e)
-        })
-    })
-}
-
 function sendJSON (res: ServerResponse, status: number, payload: unknown): void {
     res.writeHead(status, {
         'content-type': 'application/json',
@@ -170,7 +139,7 @@ export function logMiddleware (ctx: RequestContext, res: ServerResponse) {
             inputTokens: usage.inputTokens,
             outputTokens: usage.outputTokens,
             cachedTokens: usage.cachedTokens,
-        }, env.config, env.upstream)))
+        }, env.config, env.upstream))).catch(() => {})
     })
 }
 
