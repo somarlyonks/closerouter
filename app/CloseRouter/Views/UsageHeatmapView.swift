@@ -129,12 +129,26 @@ struct UsageHeatmapView: View {
             }
         }
         .aspectRatio(CGFloat(weeks) / 7.0, contentMode: .fit)
+        .overlay {
+            GeometryReader { geo in
+                let pitch = geo.size.width / CGFloat(weeks)
+                Color.clear
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            hovered = hitTest(at: location, pitch: pitch)
+                        case .ended:
+                            hovered = nil
+                        }
+                    }
+            }
+        }
         .padding(.leading, weekdayColumnWidth)
         .padding(.top, monthRowHeight)
         .overlay {
             GeometryReader { geo in
-                let plotWidth = max(0, geo.size.width - weekdayColumnWidth)
-                let pitch = plotWidth / CGFloat(weeks)
+                let pitch = max(0, geo.size.width - weekdayColumnWidth) / CGFloat(weeks)
                 ZStack(alignment: .topLeading) {
                     // Month headers along the top edge.
                     ForEach(gridData.monthLabels, id: \.col) { item in
@@ -152,19 +166,6 @@ struct UsageHeatmapView: View {
                             .frame(width: weekdayColumnWidth - 4, height: pitch, alignment: .trailing)
                             .offset(y: monthRowHeight + CGFloat(row) * pitch)
                     }
-                    // Hover hit-testing over the plot area.
-                    Color.clear
-                        .contentShape(Rectangle())
-                        .frame(width: plotWidth, height: max(0, geo.size.height - monthRowHeight))
-                        .offset(x: weekdayColumnWidth, y: monthRowHeight)
-                        .onContinuousHover { phase in
-                            switch phase {
-                            case .active(let location):
-                                hovered = hitTest(at: location, pitch: pitch)
-                            case .ended:
-                                hovered = nil
-                            }
-                        }
                     if let hovered {
                         let w = geo.size.width
                         HeatmapTooltip(cell: hovered.cell)
@@ -172,10 +173,10 @@ struct UsageHeatmapView: View {
                                 x: min(max(weekdayColumnWidth + hovered.point.x, 84), max(84, w - 84)),
                                 y: max(18, monthRowHeight + hovered.point.y - 24)
                             )
-                            .allowsHitTesting(false)
                     }
                 }
             }
+            .allowsHitTesting(false)
         }
         .frame(maxWidth: .infinity)
     }
