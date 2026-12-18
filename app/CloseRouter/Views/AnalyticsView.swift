@@ -3,6 +3,100 @@ import Combine
 import Foundation
 import SwiftUI
 
+func bucketDate(_ ms: Int64) -> Date {
+    Date(timeIntervalSince1970: Double(ms) / 1000)
+}
+
+/// X-axis geometry for the usage chart, computed once per load: the calendar
+/// unit a bar occupies, each bucket's slot (centre and half width) and the
+/// visible domain. Hover moves then only compare timestamps.
+struct ChartGeometry {
+    struct Slot {
+        let center: Int64
+        let halfWidth: Int64
+    }
+
+    let unit: Calendar.Component
+    let stepMs: Int64
+    let slots: [Int64: Slot]
+    let domain: ClosedRange<Date>
+
+    static let empty = ChartGeometry(
+        unit: .day,
+        stepMs: 86_400_000,
+        slots: [:],
+        domain: Date.distantPast...Date.distantPast)
+
+    init(stats: APIClient.AnalyticsStats, pinsDay: Bool, from: Date, to: Date) {
+        let buckets = stats.series.map(\.bucket)
+        let step = Self.medianStep(buckets, fallback: pinsDay ? 3_600_000 : 86_400_000)
+        let unit = Self.unit(forStepMs: step)
+        stepMs = step
+        self.unit = unit
+        slots = Dictionary(uniqueKeysWithValues: buckets.map { ($0, Self.slot(for: $0, unit: unit)) })
+        if pinsDay || buckets.isEmpty {
+            domain = from...to
+        } else {
+            let lower = Self.shifted(bucketDate(buckets[0]), by: -1, unit: unit)
+            let upper = Self.shifted(bucketDate(buckets[buckets.count - 1]), by: 1, unit: unit)
+            domain = lower...upper
+        }
+    }
+
+    private init(unit: Calendar.Component, stepMs: Int64, slots: [Int64: Slot], domain: ClosedRange<Date>) {
+        self.unit = unit
+        self.stepMs = stepMs
+        self.slots = slots
+        self.domain = domain
+    }
+
+    func center(of bucket: Int64) -> Date {
+        bucketDate(slots[bucket]?.center ?? bucket)
+    }
+
+    func nearestBucket(to date: Date) -> Int64? {
+        let t = Int64(date.timeIntervalSince1970 * 1000)
+        guard let nearest = slots.min(by: { abs($0.value.center - t) < abs($1.value.center - t) }) else { return nil }
+        return abs(nearest.value.center - t) <= nearest.value.halfWidth ? nearest.key : nil
+    }
+
+    /// The median gap: the server labels a merged group with its first present
+    /// day, so one short gap next to long ones must not shrink every bar.
+    private static func medianStep(_ buckets: [Int64], fallback: Int64) -> Int64 {
+        guard buckets.count > 1 else { return fallback }
+        let gaps = zip(buckets.dropFirst(), buckets).map { $0 - $1 }.filter { $0 > 0 }.sorted()
+        return gaps.isEmpty ? fallback : gaps[gaps.count / 2]
+    }
+
+    /// The unit has to stay shorter than the gap, or neighbouring buckets land
+    /// in one calendar bin and their bars draw on top of each other. Sparse
+    /// ranges therefore keep narrow bars instead of wider, overlapping ones.
+    private static func unit(forStepMs step: Int64) -> Calendar.Component {
+        let day: Int64 = 86_400_000
+        switch step {
+        case ...(day - 1): return .hour
+        case ...(day * 7 - 1): return .day
+        case ...(day * 31 - 1): return .weekOfYear
+        case ...(day * 366): return .month
+        default: return .year
+        }
+    }
+
+    /// Charts centres a bar inside the calendar unit that contains its bucket.
+    private static func slot(for bucket: Int64, unit: Calendar.Component) -> Slot {
+        let date = bucketDate(bucket)
+        guard let interval = Calendar.current.dateInterval(of: unit, for: date) else {
+            return Slot(center: bucket, halfWidth: 0)
+        }
+        let center = interval.start.addingTimeInterval(interval.duration / 2)
+        return Slot(center: Int64(center.timeIntervalSince1970 * 1000), halfWidth: Int64(interval.duration * 500))
+    }
+
+    private static func shifted(_ date: Date, by units: Int, unit: Calendar.Component) -> Date {
+        Calendar.current.date(byAdding: unit, value: units, to: date) ?? date
+    }
+}
+
 /// Loads analytics stats from /usage with date-range and provider/model filters.
 @MainActor
 final class AnalyticsViewModel: ObservableObject {
@@ -17,6 +111,8 @@ final class AnalyticsViewModel: ObservableObject {
     private let server = ServerManager.shared
 
     @Published private(set) var stats: APIClient.AnalyticsStats?
+    /// Chart axis geometry for the published stats; rebuilt only on load.
+    @Published private(set) var geometry = ChartGeometry.empty
     @Published private(set) var isLoading = false
     /// Message of the newest load if it failed; cleared when a new load starts.
     @Published private(set) var loadError: String?
@@ -48,11 +144,12 @@ final class AnalyticsViewModel: ObservableObject {
         let provider: String?
         let model: String?
         let includeHeatmap: Bool
+        let pinsDay: Bool
     }
 
     /// Outcome of one load, published only by the generation that owns it.
     private enum LoadOutcome {
-        case loaded(APIClient.AnalyticsStats)
+        case loaded(APIClient.AnalyticsStats, ChartGeometry)
         case failed(String)
     }
 
@@ -67,6 +164,7 @@ final class AnalyticsViewModel: ObservableObject {
         let generation = loadGeneration
         guard server.state.isRunning else {
             stats = nil
+            geometry = .empty
             loadError = nil
             isLoading = false
             return
@@ -78,7 +176,8 @@ final class AnalyticsViewModel: ObservableObject {
             to: to,
             provider: selectedProvider,
             model: selectedModel,
-            includeHeatmap: preset == .year
+            includeHeatmap: preset == .year,
+            pinsDay: preset == .day
         )
         isLoading = true
         loadError = nil
@@ -92,7 +191,7 @@ final class AnalyticsViewModel: ObservableObject {
     /// lands in `.failed` and is then discarded by the generation guard.
     private static func fetch(_ query: LoadQuery) async -> LoadOutcome {
         do {
-            return .loaded(try await APIClient.getAnalytics(
+            let stats = try await APIClient.getAnalytics(
                 port: query.port,
                 key: query.key,
                 from: query.from,
@@ -100,7 +199,8 @@ final class AnalyticsViewModel: ObservableObject {
                 provider: query.provider,
                 model: query.model,
                 includeHeatmap: query.includeHeatmap
-            ))
+            )
+            return .loaded(stats, ChartGeometry(stats: stats, pinsDay: query.pinsDay, from: query.from, to: query.to))
         } catch {
             return .failed(error.localizedDescription)
         }
@@ -110,8 +210,9 @@ final class AnalyticsViewModel: ObservableObject {
     private func commit(_ outcome: LoadOutcome, asOf generation: Int) {
         guard loadGeneration == generation else { return }
         switch outcome {
-        case .loaded(let loaded):
+        case .loaded(let loaded, let geometry):
             stats = loaded
+            self.geometry = geometry
             applyPairs(loaded.providerModels)
         case .failed(let message):
             loadError = message
@@ -500,11 +601,13 @@ struct AnalyticsView: View {
                         .padding(.vertical, 40)
                 } else {
                     let style = modelColors(stats)
+                    let geometry = viewModel.geometry
                     Chart {
-                        chartMarks(stats, style)
+                        chartMarks(stats, style, geometry)
                     }
                     .chartForegroundStyleScale(domain: style.domain, range: style.range)
                     .chartLegend(chartMetric == .tokens ? .visible : .hidden)
+                    .chartXScale(domain: geometry.domain)
                     .frame(height: 240)
                     .chartXAxis {
                         AxisMarks(values: .automatic) { _ in
@@ -534,7 +637,7 @@ struct AnalyticsView: View {
                                     switch phase {
                                     case .active(let location):
                                         if let (date, _) = proxy.value(at: location, as: (Date, Int).self) {
-                                            hoveredBucket = nearestBucket(to: date, in: stats)
+                                            hoveredBucket = viewModel.geometry.nearestBucket(to: date)
                                         }
                                     case .ended:
                                         hoveredBucket = nil
@@ -549,7 +652,7 @@ struct AnalyticsView: View {
     }
 
     @ChartContentBuilder
-    private func chartMarks(_ stats: APIClient.AnalyticsStats, _ style: ModelColors) -> some ChartContent {
+    private func chartMarks(_ stats: APIClient.AnalyticsStats, _ style: ModelColors, _ geometry: ChartGeometry) -> some ChartContent {
         switch chartMetric {
         case .requests:
             ForEach(stats.series) { b in
@@ -581,7 +684,7 @@ struct AnalyticsView: View {
                 // Older server without a per-model series: fall back to total tokens per bucket.
                 ForEach(stats.series) { b in
                     BarMark(
-                        x: .value("Time", bucketDate(b.bucket)),
+                        x: .value("Time", bucketDate(b.bucket), unit: geometry.unit),
                         y: .value("Tokens", b.inTokens + b.outTokens)
                     )
                     .foregroundStyle(Color.accentColor)
@@ -590,7 +693,7 @@ struct AnalyticsView: View {
             } else {
                 ForEach(stats.seriesByModel) { point in
                     BarMark(
-                        x: .value("Time", bucketDate(point.bucket)),
+                        x: .value("Time", bucketDate(point.bucket), unit: geometry.unit),
                         y: .value("Tokens", point.inTokens + point.outTokens)
                     )
                     .foregroundStyle(by: .value("Model", style.styleKeyByModel[point.model] ?? point.model))
@@ -598,7 +701,7 @@ struct AnalyticsView: View {
                 }
                 if let hovered = hoveredBucket,
                    stats.seriesByModel.contains(where: { $0.bucket == hovered }) {
-                    hoverRule(hovered, stats)
+                    hoverRule(hovered, stats, style, geometry)
                 }
             }
         }
@@ -631,32 +734,29 @@ struct AnalyticsView: View {
 
     @State private var hoveredBucket: Int64?
 
-    private func hoverRule(_ bucket: Int64, _ stats: APIClient.AnalyticsStats) -> some ChartContent {
-        RuleMark(x: .value("Hover", bucketDate(bucket)))
+    private func hoverRule(
+        _ bucket: Int64,
+        _ stats: APIClient.AnalyticsStats,
+        _ style: ModelColors,
+        _ geometry: ChartGeometry
+    ) -> some ChartContent {
+        RuleMark(x: .value("Hover", geometry.center(of: bucket)))
             .foregroundStyle(Color(nsColor: .separatorColor))
             .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
             .annotation(position: .top, overflowResolution: .init(x: .fit(to: .chart), y: .disabled)) {
-                tokensHoverCard(bucket, stats)
+                tokensHoverCard(bucket, stats, style, geometry)
             }
     }
 
     /// Hover-card header. Single-day buckets show one date (with time when
     /// hourly); aggregated groups wider than a day show the covered range,
     /// e.g. "Jun 9 \u{2013} Jun 10, 2026".
-    private func hoverHeader(_ bucket: Int64, _ stats: APIClient.AnalyticsStats) -> String {
-        let step: Int64 = stats.series.count > 1
-            ? stats.series[1].bucket - stats.series[0].bucket
-            : fallbackBucketStep
+    private func hoverHeader(_ bucket: Int64, _ stats: APIClient.AnalyticsStats, _ geometry: ChartGeometry) -> String {
+        let step = geometry.stepMs
         let start = bucketDate(bucket)
-        let end: Date
-        if let index = stats.series.firstIndex(where: { $0.bucket == bucket }) {
-            let endMs = index + 1 < stats.series.count
-                ? stats.series[index + 1].bucket - 1
-                : Int64(viewModel.to.timeIntervalSince1970 * 1000) - 1
-            end = bucketDate(max(endMs, bucket))
-        } else {
-            end = start
-        }
+        let nextStart = stats.series.first { $0.bucket > bucket }?.bucket
+            ?? Int64(geometry.domain.upperBound.timeIntervalSince1970 * 1000)
+        let end = bucketDate(max(bucket, min(bucket + step, nextStart) - 1))
         if step <= 86_400_000 {
             let time: Date.FormatStyle.TimeStyle = step <= 3_600_000 ? .shortened : .omitted
             return start.formatted(Date.FormatStyle(date: .abbreviated, time: time))
@@ -669,15 +769,19 @@ struct AnalyticsView: View {
         return "\(startText) \u{2013} \(endText)"
     }
 
-    private func tokensHoverCard(_ bucket: Int64, _ stats: APIClient.AnalyticsStats) -> some View {
+    private func tokensHoverCard(
+        _ bucket: Int64,
+        _ stats: APIClient.AnalyticsStats,
+        _ style: ModelColors,
+        _ geometry: ChartGeometry
+    ) -> some View {
         let points = stats.seriesByModel
             .filter { $0.bucket == bucket }
             .sorted { ($0.inTokens + $0.outTokens) > ($1.inTokens + $1.outTokens) }
         let totalIn = points.reduce(0) { $0 + $1.inTokens }
         let totalOut = points.reduce(0) { $0 + $1.outTokens }
         let count = points.reduce(0) { $0 + $1.count }
-        let header = hoverHeader(bucket, stats)
-        let style = modelColors(stats)
+        let header = hoverHeader(bucket, stats, geometry)
         return VStack(alignment: .leading, spacing: 4) {
             Text(header)
                 .font(.caption2)
@@ -716,34 +820,11 @@ struct AnalyticsView: View {
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(Color(nsColor: .separatorColor)))
     }
 
-    private func nearestBucket(to date: Date, in stats: APIClient.AnalyticsStats) -> Int64? {
-        let buckets = stats.series.map(\.bucket)
-        let t = Int64(date.timeIntervalSince1970 * 1000)
-        guard let nearest = buckets.min(by: { abs($0 - t) < abs($1 - t) }) else { return nil }
-        let step = buckets.count > 1 ? buckets[1] - buckets[0] : fallbackBucketStep
-        return abs(nearest - t) <= step / 2 ? nearest : nil
-    }
-
-    private var fallbackBucketStep: Int64 {
-        let hour: Int64 = 3_600_000
-        let day: Int64 = 86_400_000
-        switch viewModel.preset {
-            case .day:
-                return hour
-            default:
-                return day
-        }
-    }
-
     private var axisFormat: Date.FormatStyle {
         switch viewModel.preset {
             case .day: .dateTime.hour()
             default: .dateTime.month().day()
         }
-    }
-
-    private func bucketDate(_ ms: Int64) -> Date {
-        Date(timeIntervalSince1970: Double(ms) / 1000)
     }
 
     private let modelPalette: [Color] = [
