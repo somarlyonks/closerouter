@@ -513,9 +513,15 @@ struct AnalyticsView: View {
                         }
                     }
                     .chartYAxis {
-                        AxisMarks(position: .trailing) { _ in
+                        AxisMarks(position: .trailing) { value in
                             AxisGridLine()
-                            AxisValueLabel()
+                            AxisValueLabel {
+                                if let count = value.as(Int.self) {
+                                    Text(Format.compact(count))
+                                } else if let count = value.as(Double.self) {
+                                    Text(Format.compact(Int(count)))
+                                }
+                            }
                         }
                     }
                     .chartOverlay { proxy in
