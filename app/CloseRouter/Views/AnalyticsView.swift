@@ -499,11 +499,11 @@ struct AnalyticsView: View {
                         .frame(maxWidth: .infinity, alignment: .center)
                         .padding(.vertical, 40)
                 } else {
-                    let scale = modelStyleScale(stats)
+                    let style = modelColors(stats)
                     Chart {
-                        chartMarks(stats)
+                        chartMarks(stats, style)
                     }
-                    .chartForegroundStyleScale(domain: scale.domain, range: scale.range)
+                    .chartForegroundStyleScale(domain: style.domain, range: style.range)
                     .chartLegend(chartMetric == .tokens ? .visible : .hidden)
                     .frame(height: 240)
                     .chartXAxis {
@@ -543,7 +543,7 @@ struct AnalyticsView: View {
     }
 
     @ChartContentBuilder
-    private func chartMarks(_ stats: APIClient.AnalyticsStats) -> some ChartContent {
+    private func chartMarks(_ stats: APIClient.AnalyticsStats, _ style: ModelColors) -> some ChartContent {
         switch chartMetric {
         case .requests:
             ForEach(stats.series) { b in
@@ -587,7 +587,7 @@ struct AnalyticsView: View {
                         x: .value("Time", bucketDate(point.bucket)),
                         y: .value("Tokens", point.inTokens + point.outTokens)
                     )
-                    .foregroundStyle(by: .value("Model", point.model))
+                    .foregroundStyle(by: .value("Model", style.styleKeyByModel[point.model] ?? point.model))
                     .cornerRadius(2)
                 }
                 if let hovered = hoveredBucket,
@@ -671,7 +671,7 @@ struct AnalyticsView: View {
         let totalOut = points.reduce(0) { $0 + $1.outTokens }
         let count = points.reduce(0) { $0 + $1.count }
         let header = hoverHeader(bucket, stats)
-        let colorByModel = modelColorMap(stats)
+        let style = modelColors(stats)
         return VStack(alignment: .leading, spacing: 4) {
             Text(header)
                 .font(.caption2)
@@ -679,7 +679,7 @@ struct AnalyticsView: View {
             ForEach(points) { p in
                 HStack(spacing: 6) {
                     Circle()
-                        .fill(colorByModel[p.model] ?? .accentColor)
+                        .fill(style.colorByModel[p.model] ?? .accentColor)
                         .frame(width: 7, height: 7)
                     Text(p.model)
                         .font(.caption)
@@ -744,17 +744,67 @@ struct AnalyticsView: View {
         .blue, .green, .orange, .purple, .teal, .pink, .indigo, .mint, .red, .yellow,
     ]
 
-    private func modelStyleScale(_ stats: APIClient.AnalyticsStats) -> (domain: [String], range: [Color]) {
-        let domain = Array(Set(stats.seriesByModel.map(\.model))).sorted()
-        let range = (0..<max(domain.count, 1)).map { modelPalette[$0 % modelPalette.count] }
-        return (domain.isEmpty ? ["Tokens"] : domain, range)
+    private let preferredFamilyColors: [String: Color] = [
+        "claude": .orange,
+        "deepseek": .indigo,
+        "gemini": .green,
+        "kimi": .pink,
+    ]
+
+    private struct ModelColors {
+        let styleKeyByModel: [String: String]
+        let colorByModel: [String: Color]
+        let domain: [String]
+        let range: [Color]
     }
 
-    private func modelColorMap(_ stats: APIClient.AnalyticsStats) -> [String: Color] {
-        let domain = Array(Set(stats.seriesByModel.map(\.model))).sorted()
-        return Dictionary(uniqueKeysWithValues: domain.enumerated().map {
-            ($0.element, modelPalette[$0.offset % modelPalette.count])
+    /// One colour per legend entry: the family when several of its models share
+    /// the chart, the model itself otherwise. Styling follows the same key, so
+    /// the legend never shows two swatches of one colour.
+    private func modelColors(_ stats: APIClient.AnalyticsStats) -> ModelColors {
+        let models = Array(Set(stats.seriesByModel.map(\.model))).sorted(by: modelOrder)
+        let families = Array(Set(models.map(modelFamily))).sorted()
+        let groupsByFamily = families.count < models.count || models.count > modelPalette.count
+        let keys = groupsByFamily ? families : models
+        let colorByKey = keyColorMap(keys)
+        let styleKeyByModel = Dictionary(uniqueKeysWithValues: models.map { model in
+            (model, groupsByFamily ? modelFamily(model) : model)
         })
+        let colorByModel = styleKeyByModel.mapValues { colorByKey[$0] ?? .accentColor }
+        let range = keys.map { colorByKey[$0] ?? .accentColor }
+        return ModelColors(
+            styleKeyByModel: styleKeyByModel,
+            colorByModel: colorByModel,
+            domain: keys.isEmpty ? ["Tokens"] : keys,
+            range: range.isEmpty ? [.accentColor] : range)
+    }
+
+    private func keyColorMap(_ keys: [String]) -> [String: Color] {
+        let preferred = keys.compactMap { key in
+            preferredFamilyColors[modelFamily(key)].map { (key, $0) }
+        }
+        let reservedColors = preferred.map(\.1)
+        let sparePalette = modelPalette.filter { !reservedColors.contains($0) }
+        let availablePalette = sparePalette.isEmpty ? modelPalette : sparePalette
+        let fallback = keys
+            .filter { preferredFamilyColors[modelFamily($0)] == nil }
+            .enumerated()
+            .map { ($0.element, availablePalette[$0.offset % availablePalette.count]) }
+        return Dictionary(preferred + fallback, uniquingKeysWith: { first, _ in first })
+    }
+
+    private func modelFamily(_ model: String) -> String {
+        let separators: Set<Character> = ["-", "_", ":", "/", "@", " "]
+        guard let separator = model.firstIndex(where: separators.contains) else {
+            return model.lowercased()
+        }
+        let family = model[..<separator]
+        return family.isEmpty ? model.lowercased() : family.lowercased()
+    }
+
+    private func modelOrder(_ lhs: String, _ rhs: String) -> Bool {
+        let (left, right) = (modelFamily(lhs), modelFamily(rhs))
+        return left == right ? lhs < rhs : left < right
     }
 
     // MARK: Heatmap (Year only)
