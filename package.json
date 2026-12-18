@@ -33,10 +33,10 @@
         "@types/node": "^24",
         "@typescript/native": "npm:typescript@7.0.2",
         "eslint": "^10",
-        "scriptc": "0.5.2",
+        "scriptc": "0.6.0",
         "typescript": "npm:@typescript/typescript6@6.0.2"
     },
     "allowScripts": {
-        "scriptc@0.5.2": true
+        "scriptc@0.6.0": true
     }
 }
