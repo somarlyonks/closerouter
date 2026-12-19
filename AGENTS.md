@@ -19,10 +19,6 @@
 
 `db: "upstream:<url>#<key>"` stores usage through another closerouter's usage API. It keeps no local db: it posts one row per request to the owner's `POST /logs`, forwards `/logs`, `/logs/:id` and `/usage`, applies its own `alias`, and drops rows with a log line when the owner is unreachable (`POST /logs` answers 503 when the owner cannot store). The key follows the first `#`, never reaches `GET /config`, and is a write credential - use `https` off loopback. Uploads are fire-and-forget and bounded: rows queue in-process (limit 32), drain off the response path at one post per tick with at most 4 posts in flight, and each post opens its own connection rather than reusing the keep-alive pool (a pooled socket the owner already closed would lose the row, and rows are never replayed). Queued rows keep their prompt and response text only while those bodies fit a retained-size budget, shed newest first; whole rows are dropped only when the queue is full. A row reaches the owner only if it can be posted promptly; anything still queued is dropped, and only a row already on the wire is drained at exit. Drops are deliberate: a slow or unreachable owner, a full queue, or a shutdown with rows still queued - including rows recorded by requests that finish while the process is shutting down - all lose rows, because losing a log line is cheaper than delaying a conversation or an exit. Do not add a shutdown flush, a retry, or a durable outbox for these rows.
 
-## Version Control
-
-- **Never `git commit` without explicit approval from the user.** Leave changes in the working tree and report them; the user decides when (and whether) to commit.
-
 ## File Structure
 
 ```
