@@ -691,7 +691,8 @@ struct AnalyticsView: View {
                     .cornerRadius(2)
                 }
             } else {
-                ForEach(stats.seriesByModel) { point in
+                // Charts stacks bottom-up, so feed Z→A to put A–Z on top.
+                ForEach(familyMajorSeries(stats).reversed()) { point in
                     BarMark(
                         x: .value("Time", bucketDate(point.bucket), unit: geometry.unit),
                         y: .value("Tokens", point.inTokens + point.outTokens)
@@ -704,6 +705,16 @@ struct AnalyticsView: View {
                     hoverRule(hovered, stats, style, geometry)
                 }
             }
+        }
+    }
+
+    /// Swift Charts stacks marks in data order, so siblings go next to each
+    /// other and a bar reads as a few family bands instead of the same color
+    /// reappearing between unrelated segments. The legend and the hover card
+    /// derive from `modelOrder` too, so all three list a family in one place.
+    private func familyMajorSeries(_ stats: APIClient.AnalyticsStats) -> [APIClient.SeriesModelPoint] {
+        stats.seriesByModel.sorted { lhs, rhs in
+            lhs.bucket != rhs.bucket ? lhs.bucket < rhs.bucket : modelOrder(lhs.model, rhs.model)
         }
     }
 
@@ -775,9 +786,7 @@ struct AnalyticsView: View {
         _ style: ModelColors,
         _ geometry: ChartGeometry
     ) -> some View {
-        let points = stats.seriesByModel
-            .filter { $0.bucket == bucket }
-            .sorted { ($0.inTokens + $0.outTokens) > ($1.inTokens + $1.outTokens) }
+        let points = familyMajorSeries(stats).filter { $0.bucket == bucket }
         let totalIn = points.reduce(0) { $0 + $1.inTokens }
         let totalOut = points.reduce(0) { $0 + $1.outTokens }
         let count = points.reduce(0) { $0 + $1.count }
