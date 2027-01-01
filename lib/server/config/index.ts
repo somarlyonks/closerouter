@@ -63,6 +63,20 @@ function bootOnlyChanges (running: RuntimeConfig, next: RuntimeConfig): {field: 
     return changes
 }
 
+function normalizeBaseUrl (raw: string): string {
+    try {
+        const url = new URL(raw)
+        const pathname = url.pathname.replace(/\/+$/, '')
+        return `${url.protocol}//${url.username}:${url.password}@${url.host}${pathname}${url.search}${url.hash}`
+    } catch {
+        return raw
+    }
+}
+
+function sameBaseUrl (a: string, b: string): boolean {
+    return normalizeBaseUrl(a) === normalizeBaseUrl(b)
+}
+
 function mergeProviderSecrets (raw: string, stored: Record<string, ProviderConfig>): string {
     let parsed: unknown
     try {
@@ -79,7 +93,12 @@ function mergeProviderSecrets (raw: string, stored: Record<string, ProviderConfi
         const p = provider as Record<string, unknown>
         const copy: Record<string, unknown> = {}
         for (const [k, v] of Object.entries(p)) copy[k] = v
-        if ((p.api_key === undefined || p.api_key === '') && Object.keys(stored).includes(name)) {
+        if (
+            (p.api_key === undefined || p.api_key === '')
+            && Object.keys(stored).includes(name)
+            && typeof p.base_url === 'string'
+            && sameBaseUrl(p.base_url, stored[name].base_url)
+        ) {
             copy.api_key = stored[name].api_key
         }
         return copy

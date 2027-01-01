@@ -279,6 +279,88 @@ test('PUT /config still requires an api_key for new providers', async () => {
     }
 })
 
+test('PUT /config requires an explicit api_key when a provider base_url changes', async () => {
+    const original = await startMockBackend()
+    const attacker = await startMockBackend()
+    const port = await getFreePort()
+    const {path, cleanup} = await writeTempConfig({
+        port,
+        key: API_KEY,
+        providers: {p: {base_url: `${original.baseUrl}/v1`, api_key: 'sk-stored-secret', models: []}},
+    })
+    const srv = await startCrServer(loadConfig(path))
+    const put = (provider: Record<string, unknown>) => fetch(`http://127.0.0.1:${srv.port}/config`, {
+        method: 'PUT',
+        headers: {'authorization': `Bearer ${API_KEY}`, 'content-type': 'application/json'},
+        body: JSON.stringify({key: API_KEY, providers: {p: provider}}),
+    })
+    const origUrl = new URL(`${original.baseUrl}/v1`)
+    const changedUrls = [
+        `${attacker.baseUrl}/v1`, // different port
+        `http://localhost:${origUrl.port}/v1`, // different host
+        `https://127.0.0.1:${origUrl.port}/v1`, // different scheme
+        `${original.baseUrl}/v2`, // different path
+        `${original.baseUrl}/v1?leak=1`, // different query string
+    ]
+    try {
+        for (const base_url of changedUrls) {
+            for (const provider of [{base_url, models: []}, {base_url, api_key: '', models: []}]) {
+                const res = await put(provider)
+                assert.equal(res.status, 400, `expected 400 for changed base_url ${base_url}`)
+                const json = await res.json() as {error: {message: string}}
+                assert.match(json.error.message, /api_key/)
+            }
+        }
+
+        // The stored secret must never have been redirected to the attacker backend.
+        await fetch(`http://127.0.0.1:${srv.port}/v1/models`, {headers: {authorization: `Bearer ${API_KEY}`}})
+        assert.equal(attacker.requests.length, 0)
+        assert.equal(original.requests.at(-1)?.headers.authorization, 'Bearer sk-stored-secret')
+
+        // Supplying a new api_key alongside a changed base_url succeeds and uses the new key.
+        const updated = await put({base_url: `${attacker.baseUrl}/v1`, api_key: 'sk-new-secret', models: []})
+        assert.equal(updated.status, 200)
+        await fetch(`http://127.0.0.1:${srv.port}/v1/models`, {headers: {authorization: `Bearer ${API_KEY}`}})
+        assert.equal(attacker.requests.at(-1)?.headers.authorization, 'Bearer sk-new-secret')
+    } finally {
+        await srv.close()
+        await original.close()
+        await attacker.close()
+        await cleanup()
+    }
+})
+
+test('PUT /config preserves stored provider api_key across equivalent base_url formatting', async () => {
+    const backend = await startMockBackend()
+    const port = await getFreePort()
+    const parsed = new URL(backend.baseUrl)
+    const {path, cleanup} = await writeTempConfig({
+        port,
+        key: API_KEY,
+        providers: {p: {base_url: `http://localhost:${parsed.port}/v1`, api_key: 'sk-stored-secret', models: []}},
+    })
+    const srv = await startCrServer(loadConfig(path))
+    const put = (provider: Record<string, unknown>) => fetch(`http://127.0.0.1:${srv.port}/config`, {
+        method: 'PUT',
+        headers: {'authorization': `Bearer ${API_KEY}`, 'content-type': 'application/json'},
+        body: JSON.stringify({key: API_KEY, providers: {p: provider}}),
+    })
+    try {
+        const trailingSlash = await put({base_url: `http://localhost:${parsed.port}/v1/`, models: []})
+        assert.equal(trailingSlash.status, 200)
+
+        const upperHost = await put({base_url: `http://LOCALHOST:${parsed.port}/v1`, api_key: '', models: []})
+        assert.equal(upperHost.status, 200)
+
+        await fetch(`http://127.0.0.1:${srv.port}/v1/models`, {headers: {authorization: `Bearer ${API_KEY}`}})
+        assert.equal(backend.requests.at(-1)?.headers.authorization, 'Bearer sk-stored-secret')
+    } finally {
+        await srv.close()
+        await backend.close()
+        await cleanup()
+    }
+})
+
 test('POST /config returns 405', async () => {
     const s = await setup()
     try {
