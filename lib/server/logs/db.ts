@@ -20,7 +20,7 @@ export interface UsageEntry extends UsageCounts {
 
 let initialized = false
 
-export const SCHEMA_VERSION = 2
+export const SCHEMA_VERSION = 3
 
 const MIGRATIONS: Array<(v: number) => void> = [
     (clientVersion) => {
@@ -36,6 +36,18 @@ const MIGRATIONS: Array<(v: number) => void> = [
         exec('PRAGMA auto_vacuum = INCREMENTAL')
         exec('VACUUM')
         exec(`PRAGMA user_version = ${clientVersion + 1}`)
+    },
+    (clientVersion) => {
+        withTransaction(() => {
+            exec(`CREATE INDEX IF NOT EXISTS usage_analytics ON usage (
+                time, provider, model, status, duration_ms, ttft_ms,
+                input_tokens, output_tokens, cached_tokens
+            ) WHERE status IS NULL OR status < 400 OR status >= 500`)
+            exec(`CREATE INDEX IF NOT EXISTS usage_provider_model ON usage (
+                provider, model
+            ) WHERE provider IS NOT NULL AND model IS NOT NULL AND (status IS NULL OR status < 400 OR status >= 500)`)
+            exec(`PRAGMA user_version = ${clientVersion + 1}`)
+        })
     },
 ]
 
@@ -238,6 +250,7 @@ export interface UsageStats {
     providerModels: UsagePair[]
 }
 
+const QUARTER_HOUR = 900_000
 const HOUR = 3_600_000
 const DAY = 86_400_000
 
@@ -288,72 +301,147 @@ function rowMetrics (row: SqlRow): {count: number, inTokens: number, outTokens: 
     }
 }
 
-function collectMetricsByKey (row: SqlRow): UsageGroup {
-    const metrics = rowMetrics(row)
-    return {...metrics, key: asStr(row.key) ?? '(unknown)'}
+interface RolledUpStats {
+    count: number
+    inTokens: number
+    outTokens: number
+    cachedTokens: number
+    avgDurationMs: number
+    avgTtftMs: number
+    errorCount: number
+    series: UsageBucket[]
+    seriesByModel: UsageSeriesModelPoint[]
+    byProvider: UsageGroup[]
+    byModel: UsageGroup[]
 }
 
-function collectMetricsByBucket (row: SqlRow): UsageBucket {
-    const {count, inTokens, outTokens, cachedTokens} = rowMetrics(row)
-    return {bucket: asNum(row.bucket), count, inTokens, outTokens, cachedTokens}
+function addToGroup (
+    groups: Map<string | undefined, UsageGroup>,
+    rawKey: string | undefined,
+    metrics: {count: number, inTokens: number, outTokens: number, cachedTokens: number},
+): void {
+    const existing = groups.get(rawKey)
+    if (existing !== undefined) {
+        existing.count += metrics.count
+        existing.inTokens += metrics.inTokens
+        existing.outTokens += metrics.outTokens
+        existing.cachedTokens += metrics.cachedTokens
+    } else {
+        groups.set(rawKey, {key: rawKey ?? '(unknown)', ...metrics})
+    }
 }
 
-function rollupSeries (rows: SqlRow[]): {series: UsageBucket[], seriesByModel: UsageSeriesModelPoint[]} {
-    const series: UsageBucket[] = []
-    const seriesByModel: UsageSeriesModelPoint[] = []
+function compareStrings (a: string, b: string): number {
+    return a < b ? -1 : a > b ? 1 : 0
+}
+
+function rollupUsageStats (rows: SqlRow[]): RolledUpStats {
+    let count = 0
+    let inTokens = 0
+    let outTokens = 0
+    let cachedTokens = 0
+    let sumDuration = 0
+    let countDuration = 0
+    let sumTtft = 0
+    let countTtft = 0
+    let errorCount = 0
+
+    // Keyed on the raw nullable column value so SQL NULL stays distinct from
+    // a literal '(unknown)' string, matching SQLite GROUP BY semantics.
+    const providerMap = new Map<string | undefined, UsageGroup>()
+    const modelMap = new Map<string | undefined, UsageGroup>()
+    const seriesMap = new Map<number, UsageBucket>()
+    const seriesByModelMap = new Map<string, UsageSeriesModelPoint>()
 
     for (const row of rows) {
         const bucket = asNum(row.bucket)
+        const provider = asStr(row.provider)
+        const model = asStr(row.model)
         const metrics = rowMetrics(row)
-        seriesByModel.push({
-            bucket,
-            model: asStr(row.model) ?? '(unknown)',
-            count: metrics.count,
-            inTokens: metrics.inTokens,
-            outTokens: metrics.outTokens,
-        })
-        const last = series.length > 0 ? series[series.length - 1] : undefined
-        if (last !== undefined && last.bucket === bucket) {
-            last.count += metrics.count
-            last.inTokens += metrics.inTokens
-            last.outTokens += metrics.outTokens
-            last.cachedTokens += metrics.cachedTokens
+
+        count += metrics.count
+        inTokens += metrics.inTokens
+        outTokens += metrics.outTokens
+        cachedTokens += metrics.cachedTokens
+        sumDuration += asNum(row.sum_duration)
+        countDuration += asNum(row.count_duration)
+        sumTtft += asNum(row.sum_ttft)
+        countTtft += asNum(row.count_ttft)
+        errorCount += asNum(row.error_count)
+
+        addToGroup(providerMap, provider, metrics)
+        addToGroup(modelMap, model, metrics)
+
+        const bucketEntry = seriesMap.get(bucket)
+        if (bucketEntry !== undefined) {
+            bucketEntry.count += metrics.count
+            bucketEntry.inTokens += metrics.inTokens
+            bucketEntry.outTokens += metrics.outTokens
+            bucketEntry.cachedTokens += metrics.cachedTokens
         } else {
-            series.push({bucket, ...metrics})
+            seriesMap.set(bucket, {bucket, ...metrics})
+        }
+
+        const modelLabel = model ?? '(unknown)'
+        const seriesKey = `${bucket}\0${modelLabel}`
+        const modelPoint = seriesByModelMap.get(seriesKey)
+        if (modelPoint !== undefined) {
+            modelPoint.count += metrics.count
+            modelPoint.inTokens += metrics.inTokens
+            modelPoint.outTokens += metrics.outTokens
+        } else {
+            seriesByModelMap.set(seriesKey, {
+                bucket,
+                model: modelLabel,
+                count: metrics.count,
+                inTokens: metrics.inTokens,
+                outTokens: metrics.outTokens,
+            })
         }
     }
 
-    return {series, seriesByModel}
+    const byProvider = [...providerMap.values()].sort((a, b) => b.count - a.count)
+    const byModel = [...modelMap.values()].sort((a, b) => b.count - a.count)
+    const rawSeries = [...seriesMap.values()].sort((a, b) => a.bucket - b.bucket)
+    const rawSeriesByModel = [...seriesByModelMap.values()].sort((a, b) => a.bucket - b.bucket || compareStrings(a.model, b.model))
+    const {series, seriesByModel} = mergeSeries(rawSeries, rawSeriesByModel)
+
+    return {
+        count,
+        inTokens,
+        outTokens,
+        cachedTokens,
+        avgDurationMs: countDuration > 0 ? Math.round(sumDuration / countDuration) : 0,
+        avgTtftMs: countTtft > 0 ? Math.round(sumTtft / countTtft) : 0,
+        errorCount,
+        series,
+        seriesByModel,
+        byProvider,
+        byModel,
+    }
 }
 
 export function loadUsageStats (filters: UsageFilters = {}): UsageStats {
     if (!initialized) return emptyStats()
     try {
         const {clause, params} = usageWhere(filters)
-
-        const total = all(
-            `SELECT ${USAGE_METRICS_SQL},
-                    COALESCE(AVG(duration_ms), 0) AS avg_duration,
-                    COALESCE(AVG(ttft_ms), 0) AS avg_ttft,
-                    COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS error_count
-             FROM usage${clause}`,
-            params,
-        )[0] ?? {}
-
         const span = (filters.from !== undefined && filters.to !== undefined) ? filters.to - filters.from : 0
         const bucketMs = span > 0 && span <= 3 * DAY ? HOUR : DAY
 
-        const byProvider = all(
-            `SELECT provider AS key, ${USAGE_METRICS_SQL}
-             FROM usage${clause} GROUP BY provider ORDER BY count DESC`,
-            params,
-        ).map(collectMetricsByKey)
-
-        const byModel = all(
-            `SELECT model AS key, ${USAGE_METRICS_SQL}
-             FROM usage${clause} GROUP BY model ORDER BY count DESC`,
-            params,
-        ).map(collectMetricsByKey)
+        const rows = all(
+            `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket,
+                    provider,
+                    model,
+                    ${USAGE_METRICS_SQL},
+                    COALESCE(SUM(duration_ms), 0) AS sum_duration,
+                    COUNT(duration_ms) AS count_duration,
+                    COALESCE(SUM(ttft_ms), 0) AS sum_ttft,
+                    COUNT(ttft_ms) AS count_ttft,
+                    COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS error_count
+             FROM usage${clause}
+             GROUP BY bucket, provider, model`,
+            [bucketMs, bucketMs, ...params],
+        )
 
         // All-time provider/model pairs for the filter menus: deliberately
         // ignores from/to and the provider/model filters so an active filter
@@ -369,29 +457,7 @@ export function loadUsageStats (filters: UsageFilters = {}): UsageStats {
             model: asStr(row.model) ?? '',
         })).filter(p => p.provider !== '' && p.model !== '')
 
-        const rawSeries = rollupSeries(all(
-            `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket,
-                    COALESCE(model, '(unknown)') AS model,
-                    ${USAGE_METRICS_SQL}
-             FROM usage${clause} GROUP BY bucket, COALESCE(model, '(unknown)') ORDER BY bucket, model`,
-            [bucketMs, bucketMs, ...params],
-        ))
-        const {series, seriesByModel} = mergeSeries(rawSeries.series, rawSeries.seriesByModel)
-
-        return {
-            count: asNum(total.count),
-            inTokens: asNum(total.in_tokens),
-            outTokens: asNum(total.out_tokens),
-            cachedTokens: asNum(total.cached_tokens),
-            avgDurationMs: Math.round(asNum(total.avg_duration)),
-            avgTtftMs: Math.round(asNum(total.avg_ttft)),
-            errorCount: asNum(total.error_count),
-            series,
-            seriesByModel,
-            byProvider,
-            byModel,
-            providerModels,
-        }
+        return {...rollupUsageStats(rows), providerModels}
     } catch (e) {
         console.error('usage stats failed:', e instanceof Error ? e.message : String(e))
         return emptyStats()
@@ -441,16 +507,47 @@ function mergeSeries (series: UsageBucket[], seriesByModel: UsageSeriesModelPoin
     }
 }
 
+/** Roll up ascending 15-minute integer buckets into local calendar-day midnight
+ *  buckets. Every IANA timezone offset and DST transition aligns to 15-minute
+ *  boundaries, so no 15-minute bucket straddles local midnight. */
+function rollupLocalDays (rows: SqlRow[]): UsageBucket[] {
+    const result: UsageBucket[] = []
+    let dayStart = 0
+    let dayEnd = 0
+
+    for (const row of rows) {
+        const bucket = asNum(row.bucket)
+        const metrics = rowMetrics(row)
+        if (result.length > 0 && bucket >= dayStart && bucket < dayEnd) {
+            const last = result[result.length - 1]!
+            last.count += metrics.count
+            last.inTokens += metrics.inTokens
+            last.outTokens += metrics.outTokens
+            last.cachedTokens += metrics.cachedTokens
+        } else {
+            const d = new Date(bucket)
+            dayStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+            dayEnd = new Date(d.getFullYear(), d.getMonth(), d.getDate() + 1).getTime()
+            result.push({bucket: dayStart, ...metrics})
+        }
+    }
+
+    return result
+}
+
 export function loadUsageHeatmap (filters: UsageFilters = {}): UsageBucket[] {
     if (!initialized) return []
     try {
         const {clause, params} = usageWhere(filters)
-        return all(
-            `SELECT CAST(strftime('%s', date(time / 1000, 'unixepoch', 'localtime') || ' 00:00', 'utc') AS INTEGER) * 1000 AS bucket,
+        const rows = all(
+            `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket,
                     ${USAGE_METRICS_SQL}
-             FROM usage${clause} GROUP BY bucket ORDER BY bucket`,
-            params,
-        ).map(collectMetricsByBucket)
+             FROM usage${clause}
+             GROUP BY bucket
+             ORDER BY bucket`,
+            [QUARTER_HOUR, QUARTER_HOUR, ...params],
+        )
+        return rollupLocalDays(rows)
     } catch (e) {
         console.error('usage heatmap failed:', e instanceof Error ? e.message : String(e))
         return []

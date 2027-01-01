@@ -4,7 +4,7 @@ import {tmpdir} from 'node:os'
 import {join} from 'node:path'
 import {createServer} from 'http'
 import {
-    sqliteAvailable, openDatabase, closeDatabase, exec, run, all, get, withTransaction,
+    sqliteAvailable, openDatabase, closeDatabase, exec, run, all, get, withTransaction, type SqlParam,
 } from '../lib/db'
 import {initUsage, closeUsageLog, recordUsage, applyAlias, applyModelAliases, loadUsage, loadUsageBody, loadUsageStats, loadUsageHeatmap, expireUsageBodies, startRetentionSweep, SCHEMA_VERSION} from '../lib/server/logs/db'
 import {recordUsageEntry} from '../lib/server/logs/helper'
@@ -581,6 +581,92 @@ function sqlTests (): void {
         assert.ok(!get(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'usage'`))
     })
 
+    test('initUsage creates covering partial indexes at schema version 3 on fresh and upgraded dbs', () => {
+        assert.equal(SCHEMA_VERSION, 3)
+
+        openDatabase(':memory:')
+        initUsage()
+        assert.equal(get('PRAGMA user_version')?.user_version as number, 3)
+        assert.ok(get(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'usage_time'`))
+        assert.ok(get(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'usage_analytics'`))
+        assert.ok(get(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'usage_provider_model'`))
+
+        // simulate upgrading an existing v2 database that lacks the v3 indexes
+        openDatabase(':memory:')
+        initUsage()
+        run('DROP INDEX usage_analytics')
+        run('DROP INDEX usage_provider_model')
+        run('PRAGMA user_version = 2')
+        run(`INSERT INTO usage (request_id, time, method, path, provider, model, status)
+            VALUES (?, ?, ?, ?, ?, ?, ?)`, ['v2-row', 1000, 'POST', '/v1/chat/completions', 'p1', 'm1', 200])
+
+        initUsage()
+        assert.equal(get('PRAGMA user_version')?.user_version as number, 3)
+        assert.ok(get(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'usage_time'`))
+        assert.ok(get(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'usage_analytics'`))
+        assert.ok(get(`SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'usage_provider_model'`))
+        assert.equal(all('SELECT COUNT(*) AS n FROM usage')[0]!.n as number, 1)
+    })
+
+    test('usage analytics queries use covering partial indexes', () => {
+        openDatabase(':memory:')
+        initUsage()
+        const now = Date.now()
+        recordUsage({
+            requestId: 'qp1', time: now, method: 'POST', path: '/v1/chat/completions',
+            provider: 'p1', model: 'm1', status: 200, durationMs: 100, ttftMs: 10,
+            inputTokens: 10, outputTokens: 20, cachedTokens: 2,
+        })
+
+        const planDetails = (sql: string, params: SqlParam[] = []): string =>
+            all(`EXPLAIN QUERY PLAN ${sql}`, params).map(r => String(r.detail)).join('\n')
+
+        const statsUnfiltered = planDetails(
+            `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket, provider, model,
+                    COUNT(*) AS count, COALESCE(SUM(input_tokens), 0) AS in_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS out_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                    COALESCE(SUM(duration_ms), 0) AS sum_duration, COUNT(duration_ms) AS count_duration,
+                    COALESCE(SUM(ttft_ms), 0) AS sum_ttft, COUNT(ttft_ms) AS count_ttft,
+                    COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS error_count
+             FROM usage WHERE (status IS NULL OR status < 400 OR status >= 500)
+             GROUP BY bucket, provider, model`,
+            [86_400_000, 86_400_000],
+        )
+        assert.match(statsUnfiltered, /COVERING INDEX usage_analytics/)
+
+        const statsFiltered = planDetails(
+            `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket, provider, model,
+                    COUNT(*) AS count, COALESCE(SUM(input_tokens), 0) AS in_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS out_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens,
+                    COALESCE(SUM(duration_ms), 0) AS sum_duration, COUNT(duration_ms) AS count_duration,
+                    COALESCE(SUM(ttft_ms), 0) AS sum_ttft, COUNT(ttft_ms) AS count_ttft,
+                    COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END), 0) AS error_count
+             FROM usage WHERE time >= ? AND time <= ? AND (status IS NULL OR status < 400 OR status >= 500)
+             GROUP BY bucket, provider, model`,
+            [86_400_000, 86_400_000, now - 86_400_000, now],
+        )
+        assert.match(statsFiltered, /COVERING INDEX usage_analytics/)
+
+        const providerModelsPlan = planDetails(
+            `SELECT DISTINCT provider, model
+             FROM usage
+             WHERE provider IS NOT NULL AND model IS NOT NULL
+               AND (status IS NULL OR status < 400 OR status >= 500)
+             ORDER BY provider, model`,
+        )
+        assert.match(providerModelsPlan, /usage_provider_model/)
+
+        const heatmapPlan = planDetails(
+            `SELECT (time / CAST(? AS INTEGER)) * CAST(? AS INTEGER) AS bucket,
+                    COUNT(*) AS count, COALESCE(SUM(input_tokens), 0) AS in_tokens,
+                    COALESCE(SUM(output_tokens), 0) AS out_tokens, COALESCE(SUM(cached_tokens), 0) AS cached_tokens
+             FROM usage WHERE time >= ? AND time <= ? AND (status IS NULL OR status < 400 OR status >= 500)
+             GROUP BY bucket ORDER BY bucket`,
+            [900_000, 900_000, now - 86_400_000, now],
+        )
+        assert.match(heatmapPlan, /COVERING INDEX usage_analytics/)
+    })
+
     test('loadUsageStats aggregates totals, filters, series and breakdowns', () => {
         openDatabase(':memory:')
         initUsage()
@@ -790,6 +876,82 @@ function sqlTests (): void {
         const combined = loadUsageHeatmap({from: today, provider: 'p1', model: 'm1'})
         assert.deepEqual(combined.map(b => b.bucket), [today])
         assert.equal(combined[0]!.inTokens, 10)
+    })
+
+    test('loadUsageStats handles empty results, null durations, and null vs literal unknown keys', () => {
+        openDatabase(':memory:')
+        initUsage()
+
+        // empty database returns zeroes without NaN
+        const empty = loadUsageStats()
+        assert.equal(empty.count, 0)
+        assert.equal(empty.avgDurationMs, 0)
+        assert.equal(empty.avgTtftMs, 0)
+        assert.equal(empty.errorCount, 0)
+        assert.deepEqual(empty.series, [])
+        assert.deepEqual(empty.seriesByModel, [])
+        assert.deepEqual(empty.byProvider, [])
+        assert.deepEqual(empty.byModel, [])
+        assert.deepEqual(empty.providerModels, [])
+
+        const base = Math.floor(Date.now() / DAY_MS) * DAY_MS + 3_600_000
+        // all-NULL duration/ttft rows
+        recordUsage({
+            requestId: 'n1', time: base, method: 'POST', path: '/v1/chat/completions',
+            status: 200, inputTokens: 10, outputTokens: 20,
+        })
+        const allNull = loadUsageStats()
+        assert.equal(allNull.count, 1)
+        assert.equal(allNull.avgDurationMs, 0)
+        assert.equal(allNull.avgTtftMs, 0)
+
+        // add literal '(unknown)' provider/model, another provider with same model,
+        // a 4xx (excluded) and a 5xx (included in errorCount), with selective durations
+        recordUsage({
+            requestId: 'u1', time: base + 1000, method: 'POST', path: '/v1/chat/completions',
+            provider: '(unknown)', model: '(unknown)', status: 200,
+            durationMs: 100, ttftMs: 10, inputTokens: 5, outputTokens: 6,
+        })
+        recordUsage({
+            requestId: 'p1m1', time: base + 2000, method: 'POST', path: '/v1/chat/completions',
+            provider: 'p1', model: 'm1', status: 502,
+            durationMs: 200, ttftMs: 30, inputTokens: 7, outputTokens: 8,
+        })
+        recordUsage({
+            requestId: 'p2m1', time: base + 3000, method: 'POST', path: '/v1/chat/completions',
+            provider: 'p2', model: 'm1', status: undefined,
+            inputTokens: 3, outputTokens: 4,
+        })
+        recordUsage({
+            requestId: '4xx', time: base + 4000, method: 'POST', path: '/v1/chat/completions',
+            provider: 'p1', model: 'm1', status: 429,
+            durationMs: 9999, ttftMs: 9999, inputTokens: 100, outputTokens: 100,
+        })
+
+        const stats = loadUsageStats()
+        assert.equal(stats.count, 4)
+        assert.equal(stats.errorCount, 1)
+        // averages ignore NULL rows: (100 + 200) / 2 = 150, (10 + 30) / 2 = 20
+        assert.equal(stats.avgDurationMs, 150)
+        assert.equal(stats.avgTtftMs, 20)
+
+        // NULL and literal '(unknown)' stay distinct in byProvider and byModel
+        const unknownProviders = stats.byProvider.filter(g => g.key === '(unknown)')
+        assert.equal(unknownProviders.length, 2)
+        assert.deepEqual(unknownProviders.map(g => g.inTokens).sort((a, b) => a - b), [5, 10])
+
+        const unknownModels = stats.byModel.filter(g => g.key === '(unknown)')
+        assert.equal(unknownModels.length, 2)
+        assert.deepEqual(unknownModels.map(g => g.inTokens).sort((a, b) => a - b), [5, 10])
+
+        // seriesByModel merges NULL with '(unknown)' and merges same model across providers
+        assert.equal(stats.series.length, 1)
+        assert.equal(stats.seriesByModel.length, 2)
+        assert.deepEqual(stats.seriesByModel.map(p => p.model), ['(unknown)', 'm1'])
+        assert.equal(stats.seriesByModel[0]!.count, 2)
+        assert.equal(stats.seriesByModel[0]!.inTokens, 15)
+        assert.equal(stats.seriesByModel[1]!.count, 2)
+        assert.equal(stats.seriesByModel[1]!.inTokens, 10)
     })
 }
 
